@@ -7,3 +7,9 @@ build/
 dist/
 notebooks/
 tests/
+.github/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+specs/
+scripts/

@@ -1,0 +1,30 @@
+# Compose template for running kptncook with Portainer (Unraid host).
+#
+# Secrets and the Mealie URL are not stored in this repository. Set them as
+# environment variables of the Portainer stack (or in a .env file next to this
+# file): KPTNCOOK_API_KEY, KPTNCOOK_ACCESS_TOKEN, MEALIE_URL, MEALIE_API_TOKEN.
+#
+# The image is built by .github/workflows/docker.yml on every push to main.
+
+name: kptncookSync2
+services:
+    kptncook:
+        image: ghcr.io/thezargs/kptncook:latest
+        container_name: kptncook2
+        #network_mode: host
+        cpuset: "4-11"
+        volumes:
+            - /mnt/user/appdata/docker/kptncookSync2:/data
+        labels:
+            - net.unraid.docker.managed=dockerman
+            - com.centurylinklabs.watchtower.enable=true
+        environment:
+            - KPTNCOOK_API_KEY=${KPTNCOOK_API_KEY:-}
+            - KPTNCOOK_ACCESS_TOKEN=${KPTNCOOK_ACCESS_TOKEN:-}
+            - MEALIE_URL=${MEALIE_URL:-}
+            - MEALIE_API_TOKEN=${MEALIE_API_TOKEN:-}
+        command: sync
+        #command: backup-favorites
+        #entrypoint: ["tail", "-f", "/dev/null"]
+        #entrypoint: ["/bin/sh", "-c"]
+        #command: ["kptncook backup-favorites && kptncook sync-with-mealie && kptncook sync"]
