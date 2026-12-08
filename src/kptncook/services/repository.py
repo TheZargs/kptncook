@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date
 
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 
 from kptncook.config import get_settings
 from kptncook.models import Recipe
+from kptncook.recipe_admission import admit_recipes, RecipeAdmissionError
 from kptncook.repositories import (
     RecipeInDb,
     RecipeRepository,
@@ -47,7 +49,8 @@ def _extract_recipe_id(data: dict[object, object]) -> str | None:
 def _log_invalid_entries(invalid_entries: list[InvalidStoredRecipe]) -> None:
     for entry in invalid_entries:
         label = entry.recipe_id or f"entry #{entry.position}"
-        logger.warning("Skipping invalid stored recipe %s: %s", label, entry.reason)
+        with suppress(Exception):
+            logger.warning("Skipping invalid stored recipe %s: %s", label, entry.reason)
 
 
 def get_repository() -> RecipeRepository:
@@ -61,11 +64,13 @@ def repository_needs_sync(sync_date: date) -> bool:
         raise RepositoryServiceError(str(exc)) from exc
 
 
-def save_recipe_entries(recipes: list[RecipeInDb]) -> int:
+def save_recipe_entries(
+    recipes: list[RecipeInDb], *, expected: dict[str, RecipeInDb] | None = None
+) -> int:
     if not recipes:
         return 0
     try:
-        get_repository().add_list(recipes)
+        get_repository().add_list(recipes, expected=expected)
     except RepositoryError as exc:
         raise RepositoryServiceError(str(exc)) from exc
     return len(recipes)
@@ -78,10 +83,28 @@ def list_repository_entries() -> list[RecipeInDb]:
         raise RepositoryServiceError(str(exc)) from exc
 
 
-def load_repository_recipes() -> RepositoryRecipesResult:
+def load_repository_recipes(
+    *,
+    entries: list[RecipeInDb] | None = None,
+    oid: str | None = None,
+    uid: str | None = None,
+) -> RepositoryRecipesResult:
+    """Validate matching raw identities, keeping positions in the single snapshot."""
     recipes: list[Recipe] = []
     invalid_entries: list[InvalidStoredRecipe] = []
-    for position, repo_recipe in enumerate(list_repository_entries(), start=1):
+    if entries is None:
+        entries = list_repository_entries()
+    selected = [
+        (position, entry)
+        for position, entry in enumerate(entries, start=1)
+        if (oid is None or _extract_recipe_id(entry.data) == oid)
+        and (uid is None or entry.data.get("uid") == uid)
+    ]
+    try:
+        admit_recipes([entry.data for _, entry in selected])
+    except RecipeAdmissionError as exc:
+        raise RepositoryServiceError(str(exc)) from None
+    for position, repo_recipe in selected:
         try:
             recipes.append(Recipe.model_validate(repo_recipe.data))
         except ValidationError as exc:
@@ -102,19 +125,21 @@ def list_repository_recipes() -> list[Recipe]:
 
 
 def get_repository_recipe_by_oid(oid: str) -> list[Recipe]:
-    result = load_repository_recipes()
+    result = load_repository_recipes(oid=oid)
     _log_invalid_entries(result.invalid_entries)
-    return [recipe for recipe in result.recipes if recipe.id.oid == oid]
+    return result.recipes
 
 
-def delete_recipe_ids(ids: list[str]) -> tuple[list[str], list[str]]:
+def delete_recipe_ids(
+    ids: list[str], *, expected: dict[str, RecipeInDb] | None = None
+) -> tuple[list[str], list[str]]:
     try:
-        return get_repository().delete_by_ids(ids)
+        return get_repository().delete_by_ids(ids, expected=expected)
     except RepositoryError as exc:
         raise RepositoryServiceError(str(exc)) from exc
 
 
-def list_repository_ids() -> dict[object, RecipeInDb]:
+def list_repository_ids() -> dict[str, RecipeInDb]:
     try:
         return get_repository().list_by_id()
     except RepositoryError as exc:

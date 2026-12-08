@@ -1,5 +1,3 @@
-import json
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -10,15 +8,14 @@ from kptncook import _extract_mealie_detail_message
 from kptncook.config import settings
 from kptncook.http_errors import UserFacingError
 from kptncook.mealie import (
-    ASSET_DOWNLOAD_TIMEOUT,
     MealieApiClient,
     Recipe,
     RecipeTag,
-    RecipeStep,
     RecipeWithImage,
     kptncook_to_mealie,
 )
-from kptncook.models import Image, LocalizedString, RecipeId
+from kptncook.models import Image
+from kptncook.models import Recipe as KptnCookRecipe
 from kptncook.services import workflows
 
 
@@ -75,11 +72,12 @@ def test_parse_mealie_recipe_pydantic_update():
     assert recipe.name == mealie_recipe["name"]
 
 
-def test_skip_validation_errors():
+def test_inventory_validation_errors_are_not_skipped():
     invalid_recipes = [
         {"id": "123", "nutrition": "not a nutrition dict"},
     ]
-    assert MealieApiClient.validate_recipes(invalid_recipes) == []
+    with pytest.raises(ValueError, match="inventory.*position 1"):
+        MealieApiClient.validate_recipes(invalid_recipes)
 
 
 def test_upload_asset_follows_redirects(monkeypatch):
@@ -87,11 +85,9 @@ def test_upload_asset_follows_redirects(monkeypatch):
     image = Image(name="step.jpg", url="http://images.kptncook.com/step.jpg")
     seen = {}
 
-    def fake_get(url, follow_redirects=False, **kwargs):
+    def fake_download(url, follow_redirects=False):
         seen["follow_redirects"] = follow_redirects
-        seen["timeout"] = kwargs.get("timeout")
-        request = httpx.Request("GET", url)
-        return httpx.Response(200, request=request, content=b"image-bytes")
+        return b"\xff\xd8\xff\xe0synthetic"
 
     def fake_post(path, data=None, files=None, **kwargs):
         request = httpx.Request("POST", f"http://mealie.local/api{path}")
@@ -101,13 +97,12 @@ def test_upload_asset_follows_redirects(monkeypatch):
             json={"fileName": "step.jpg", "name": "step", "icon": "mdi-file-image"},
         )
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr("kptncook.mealie.download_image", fake_download)
     client.post = fake_post
 
     result = client.upload_asset("recipe-slug", image)
 
     assert seen["follow_redirects"] is True
-    assert seen["timeout"] == ASSET_DOWNLOAD_TIMEOUT
     assert result["fileName"] == "step.jpg"
 
 
@@ -130,48 +125,49 @@ def test_login_with_token_preserves_existing_headers():
     assert client.headers["authorization"] == "Bearer token-123"
 
 
-def test_post_recipe_trunk_uses_json_request():
-    client = MealieApiClient("http://mealie.local/api")
-    seen = {}
-
-    def fake_post(path, **kwargs):
-        seen["path"] = path
-        seen["kwargs"] = kwargs
-        request = httpx.Request("POST", f"http://mealie.local/api{path}")
-        return httpx.Response(200, request=request, json="recipe-slug")
-
-    client.post = fake_post
-
-    slug = client._post_recipe_trunk_and_get_slug("Test recipe")
-
-    assert slug == "recipe-slug"
-    assert seen["path"] == "/recipes"
-    assert seen["kwargs"]["json"] == {"name": "Test recipe"}
-    assert "data" not in seen["kwargs"]
-
-
-def test_scrape_image_for_recipe_uses_json_content_type():
+@pytest.mark.parametrize(
+    ("source_path", "image_bytes", "extension"),
+    [
+        ("/cover", b"\x89PNG\r\n\x1a\nsynthetic", "png"),
+        ("/cover.jpg", b"RIFF\x10\x00\x00\x00WEBPVP8 synthetic", "webp"),
+        ("/cover.png", b"\xff\xd8\xff\xe0synthetic", "jpg"),
+    ],
+)
+def test_cover_image_is_downloaded_and_uploaded(
+    monkeypatch, source_path, image_bytes, extension
+):
     client = MealieApiClient("http://mealie.local/api")
     recipe = RecipeWithImage(
         name="Test recipe",
-        image_url="https://images.example/test.jpg",
+        image_url=f"https://images.example{source_path}?kptnkey=KEY",
     )
+    downloads = []
+
+    def image_response(request):
+        downloads.append(str(request.url))
+        if request.url.path == source_path:
+            return httpx.Response(302, headers={"Location": "/download"})
+        return httpx.Response(200, content=image_bytes)
+
+    images = httpx.AsyncClient(transport=httpx.MockTransport(image_response))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: images)
     seen = {}
 
-    def fake_post(path, **kwargs):
+    def fake_put(path, **kwargs):
         seen["path"] = path
         seen["kwargs"] = kwargs
-        request = httpx.Request("POST", f"http://mealie.local/api{path}")
+        request = httpx.Request("PUT", f"http://mealie.local/api{path}")
         return httpx.Response(200, request=request, json={})
 
-    client.post = fake_post
+    client.put = fake_put
+    client.post = lambda *a, **kw: pytest.fail("Mealie must not scrape the URL")
 
     client._scrape_image_for_recipe(recipe, "recipe-slug")
 
+    assert downloads == [recipe.image_url, "https://images.example/download"]
     assert seen["path"] == "/recipes/recipe-slug/image"
-    assert seen["kwargs"]["content"] == json.dumps({"url": recipe.image_url})
-    assert seen["kwargs"]["headers"]["Content-Type"] == "application/json"
-    assert "data" not in seen["kwargs"]
+    assert seen["kwargs"]["files"] == {"image": (f"cover.{extension}", image_bytes)}
+    assert seen["kwargs"]["data"] == {"extension": extension}
 
 
 def test_create_item_uses_json_content_type():
@@ -227,37 +223,11 @@ def test_update_tag_ids_reuses_existing_tags_case_insensitively(monkeypatch):
     assert updated.tags[0].name == "Dessert"
 
 
-def test_update_recipe_uses_json_content_type():
-    client = MealieApiClient("http://mealie.local/api")
-    recipe = Recipe(name="Test recipe", slug="recipe-slug")
-    seen = {}
-
-    def fake_put(path, **kwargs):
-        seen["path"] = path
-        seen["kwargs"] = kwargs
-        request = httpx.Request("PUT", f"http://mealie.local/api{path}")
-        return httpx.Response(
-            200,
-            request=request,
-            json=recipe.model_dump(mode="json", by_alias=True),
-        )
-
-    client.put = fake_put
-
-    updated = client._update_recipe(recipe, "recipe-slug")
-
-    assert updated.name == "Test recipe"
-    assert seen["path"] == "/recipes/recipe-slug"
-    assert seen["kwargs"]["content"] == recipe.model_dump_json()
-    assert seen["kwargs"]["headers"]["Content-Type"] == "application/json"
-    assert "data" not in seen["kwargs"]
-
-
 def test_get_mealie_client_uses_token(monkeypatch):
     called = {}
 
     class FakeClient:
-        def __init__(self, base_url):
+        def __init__(self, base_url, **kwargs):
             self.base_url = base_url
 
         def login_with_token(self, token):
@@ -281,7 +251,7 @@ def test_get_mealie_client_uses_username_password(monkeypatch):
     called = {}
 
     class FakeClient:
-        def __init__(self, base_url):
+        def __init__(self, base_url, **kwargs):
             self.base_url = base_url
 
         def login_with_token(self, token):
@@ -334,102 +304,21 @@ def test_extract_mealie_detail_message_reads_detail_message():
     assert _extract_mealie_detail_message(response) == "Recipe already exists"
 
 
-def test_kptncook_to_mealie_allows_missing_image_url():
-    fake_recipe = SimpleNamespace(
-        ingredients=[],
-        localized_title=LocalizedString(de="Test title"),
-        author_comment=LocalizedString(de="Test note"),
-        recipe_nutrition=SimpleNamespace(calories=1, protein=2, fat=3, carbohydrate=4),
-        preparation_time=10,
-        cooking_time=5,
-        steps=[],
-        active_tags=None,
-        id=RecipeId.model_validate({"$oid": "abc123"}),
-        get_image_url=lambda _api_key: None,
-    )
+def test_kptncook_to_mealie_allows_missing_image_url(minimal):
+    minimal["imageList"] = []
+    recipe = KptnCookRecipe.model_validate(minimal)
 
-    mealie_recipe = kptncook_to_mealie(fake_recipe, api_key="test")
+    mealie_recipe = kptncook_to_mealie(recipe, api_key="test")
 
     assert mealie_recipe.image_url is None
 
 
-def test_create_recipe_skips_scrape_without_image_url(monkeypatch):
-    client = MealieApiClient("http://mealie.local/api")
-    recipe = RecipeWithImage(name="Test recipe", image_url=None)
-    called = {"scrape": False}
+def test_delete_via_slug_accepts_empty_response():
+    def handle(request):
+        assert request.method == "DELETE"
+        assert request.url.path == "/api/recipes/test"
+        return httpx.Response(204)
 
-    def fake_post_recipe_trunk_and_get_slug(_recipe_name):
-        return "recipe-slug"
-
-    def passthrough(recipe_obj, *_args, **_kwargs):
-        return recipe_obj
-
-    def passthrough_update_tag_ids(recipe_obj):
-        return recipe_obj
-
-    def fake_post(path, **_kwargs):
-        called["scrape"] = True
-        request = httpx.Request("POST", f"http://mealie.local/api{path}")
-        return httpx.Response(200, request=request, json={})
-
-    monkeypatch.setattr(
-        client, "_post_recipe_trunk_and_get_slug", fake_post_recipe_trunk_and_get_slug
-    )
-    client.post = fake_post
-    monkeypatch.setattr(client, "_update_user_and_group_id", passthrough)
-    monkeypatch.setattr(client, "_update_item_ids", passthrough)
-    monkeypatch.setattr(client, "_update_tag_ids", passthrough_update_tag_ids)
-    monkeypatch.setattr(client, "enrich_recipe_with_step_images", passthrough)
-    monkeypatch.setattr(client, "_update_recipe", passthrough)
-
-    result = client.create_recipe(recipe)
-
-    assert called["scrape"] is False
-    assert result.slug == "recipe-slug"
-
-
-def test_create_recipe_continues_when_step_images_fail(monkeypatch):
-    client = MealieApiClient("http://mealie.local/api")
-    recipe = RecipeWithImage(
-        name="Test recipe",
-        image_url=None,
-        recipe_instructions=[
-            RecipeStep(
-                text="Step 1",
-                image=Image(name="step.jpg", url="http://images.kptncook.com/step.jpg"),
-            )
-        ],
-        extras={"kptncook_id": "abc123"},
-    )
-    called = {"update": False}
-
-    def fake_post_recipe_trunk_and_get_slug(_recipe_name):
-        return "recipe-slug"
-
-    def passthrough(recipe_obj, *_args, **_kwargs):
-        return recipe_obj
-
-    def passthrough_update_tag_ids(recipe_obj):
-        return recipe_obj
-
-    def fake_update_recipe(recipe_obj, _slug):
-        called["update"] = True
-        return recipe_obj
-
-    def fail_upload_asset(_slug, _image):
-        raise httpx.HTTPError("boom")
-
-    monkeypatch.setattr(
-        client, "_post_recipe_trunk_and_get_slug", fake_post_recipe_trunk_and_get_slug
-    )
-    monkeypatch.setattr(client, "_update_user_and_group_id", passthrough)
-    monkeypatch.setattr(client, "_update_item_ids", passthrough)
-    monkeypatch.setattr(client, "_update_tag_ids", passthrough_update_tag_ids)
-    monkeypatch.setattr(client, "_update_recipe", fake_update_recipe)
-    monkeypatch.setattr(client, "upload_asset", fail_upload_asset)
-
-    result = client.create_recipe(recipe)
-
-    assert called["update"] is True
-    assert result.slug == "recipe-slug"
-    assert result.extras["kptncook_id"] == "abc123"
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        client = MealieApiClient("http://mealie.local/api", client=http)
+        assert client.delete_via_slug("test") is None

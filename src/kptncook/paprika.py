@@ -8,201 +8,348 @@ file format:
 """
 
 import base64
-import glob
 import gzip
+import hashlib
 import json
 import logging
 import os
-import re
-import secrets
+import uuid
 import tempfile
+from contextlib import suppress
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 import httpx
-from jinja2 import Template
 
 from kptncook.config import get_settings
+from kptncook.durability import fsync_directory
 from kptncook.exporter_utils import (
+    BatchExportError,
+    BudgetedWriter,
+    ExportBudget,
+    ExportLimitError,
+    ExportPublicationUncertain,
+    validate_export_batch_size,
     asciify_string,
+    bounded_export_filename,
     get_cover,
+    format_quantity,
+    ingredient_name,
     get_step_text,
-    move_to_target_dir,
+    move_to_free_target,
     write_zip,
+    validate_export_id,
 )
+from kptncook.image_download import download_image
 from kptncook.ingredient_groups import iter_ingredient_groups
-from kptncook.models import Image, Ingredient, Recipe, localized_fallback
-
-PAPRIKA_RECIPE_TEMPLATE = """{
-   "uid":"{{recipe.id.oid}}",
-   "name":"{{localized_fallback(recipe.localized_title)|default('',true)}}",
-   "directions": "{% for step in recipe.steps %}{{get_step_text(step)|default('',true)}}\\n{% endfor %}",
-   "servings":"2",
-   "rating":0,
-   "difficulty":"",
-   "ingredients":"{{ingredients_text}}",
-   "notes":"",
-   "created":"{{dtnow}}",
-   "image_url":null,
-   "cook_time":"{{recipe.cooking_time|default('',true)}}",
-   "prep_time":"{{recipe.preparation_time|default('',true)}}",
-   "source":"Kptncook",
-   "source_url":"",
-   "hash" : "{{hash}}",
-   "photo_hash":null,
-   "photos":[],
-   "photo": "{{cover_filename}}",
-   "nutritional_info":"{% for nutrient, amount in recipe.recipe_nutrition %}{{nutrient}}: {{amount}}\\n{% endfor %}",
-   "photo_data":"{{cover_img}}",
-   "photo_large":null,
-   "categories":["Kptncook"]
-}
-"""  # noqa: E501
+from kptncook.models import (
+    Image,
+    Ingredient,
+    Recipe,
+    localized_fallback,
+    scale_quantity,
+)
 
 logger = logging.getLogger(__name__)
-IMAGE_DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
+
+# Fixed namespace so a KptnCook recipe always maps to the same Paprika UID,
+# letting Paprika recognise re-imports of the same recipe.
+PAPRIKA_UID_NAMESPACE = uuid.UUID("6f0c2f64-5a7e-4f43-9a55-6b7074636f6b")
+
+
+def paprika_uid(oid: str, purpose: str = "recipe") -> str:
+    """Return the uppercase UUID Paprika expects, derived from a KptnCook OID.
+
+    Paprika 4 refuses to import recipes whose ``uid`` is not a UUID, such as
+    the 24-hex KptnCook OID.
+    """
+    name = oid if purpose == "recipe" else f"{oid}:{purpose}"
+    return str(uuid.uuid5(PAPRIKA_UID_NAMESPACE, name)).upper()
+
+
+def _sha256_upper(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest().upper()
+
+
+def _content_hash(document: dict[str, Any]) -> str:
+    content = {
+        key: value
+        for key, value in document.items()
+        # created is the export time, not recipe content.
+        if key not in ("hash", "created", "photo_data", "photos")
+    }
+    return _sha256_upper(json.dumps(content, sort_keys=True).encode("utf-8"))
 
 
 class GeneratedData:
-    def __init__(
-        self, cover_filename: str | None, cover_img: str | None, dtnow: str, hash_: str
-    ):
+    def __init__(self, cover_filename: str | None, cover_img: str | None, dtnow: str):
         self.cover_filename = cover_filename
         self.cover_img = cover_img
         self.dtnow = dtnow
-        self.hash = hash_
 
 
 class PaprikaExporter:
-    invalid_control_chars = re.compile(r"[\x00-\x08\x0B-\x0C\x0E-\x1F\x7F-\x9F]")
-    template = Template(PAPRIKA_RECIPE_TEMPLATE, trim_blocks=True)
-    unescaped_newline = re.compile(r"(?<!\\)\n")
-
     def export(self, recipes: list[Recipe]) -> str:
-        export_data = self.get_export_data(recipes=recipes)
-        filename = self.get_export_filename(export_data=export_data, recipes=recipes)
-        tmp_dir = tempfile.mkdtemp()
-        filename_full_path = self.save_recipes(
-            export_data=export_data, directory=tmp_dir, filename=filename
-        )
-        move_to_target_dir(
-            source=filename_full_path, target=os.path.join(str(Path.cwd()), filename)
-        )
-        return filename
+        validate_export_batch_size(len(recipes))
+        for recipe in recipes:
+            recipe.validate_scaled_quantities()
+            validate_export_id(recipe.id.oid)
+        # Retain only recipe references, with the same last-identity-wins policy
+        # as get_export_data; serialized covers/JSON live for one recipe only.
+        unique = {recipe.id.oid: recipe for recipe in recipes}
+        filename = self.get_export_filename(export_data=unique, recipes=recipes)
+        budget = ExportBudget()
+        index = -1
+        failed_recipe_id = "archive"
+        scratch = tempfile.TemporaryDirectory()
+        try:
+            tmp_dir = Path(scratch.name)
+            entries = []
+            for index, (identifier, recipe) in enumerate(unique.items()):
+                failed_recipe_id = identifier
+                path = tmp_dir / f"recipe_{identifier}.paprikarecipe"
+                data = self.get_recipe_as_json_string(recipe, budget=budget).encode(
+                    "utf-8"
+                )
+                budget.charge_output(len(data))
+                with path.open("wb") as output:
+                    with gzip.GzipFile(
+                        filename=str(path),
+                        mode="wb",
+                        fileobj=BudgetedWriter(output, budget),
+                    ) as compressed:
+                        compressed.write(data)
+                entries.append((path.name, path))
+            filename_full_path = tmp_dir / filename
+            failed_recipe_id = "archive"
+            write_zip(filename_full_path, entries, budget=budget)
+            # never overwrite an existing export; pick a free name instead
+            disambiguator = recipes[0].id.oid if len(unique) == 1 else None
+            target = move_to_free_target(
+                source=filename_full_path,
+                directory=Path.cwd(),
+                stem=Path(filename).stem,
+                extension=Path(filename).suffix,
+                disambiguator=disambiguator,
+                budget=budget,
+            )
+        except (ExportLimitError, ExportPublicationUncertain) as exc:
+            # Paprika publishes one archive: staged recipes are not receipts.
+            raise BatchExportError(
+                (),
+                failed_recipe_id,
+                len(unique) - index - 1,
+                exc,
+                unpublished_count=len(unique),
+            ) from exc
+        finally:
+            try:
+                scratch.cleanup()
+            except OSError:
+                with suppress(Exception):
+                    logger.warning(
+                        "Could not clean up Paprika staging directory %s", scratch.name
+                    )
+        return target.name
 
     def get_export_filename(
-        self, export_data: dict[str, str], recipes: list[Recipe]
+        self, export_data: dict[str, Any], recipes: list[Recipe]
     ) -> str:
         if len(export_data) == 1:
-            return (
+            return bounded_export_filename(
                 asciify_string(
-                    s=localized_fallback(recipes[0].localized_title) or "recipe"
-                )
-                + ".paprikarecipes"
+                    s=localized_fallback(
+                        recipes[0].localized_title,
+                        language=get_settings().kptncook_lang,
+                    )
+                    or "recipe"
+                ),
+                ".paprikarecipes",
             )
         else:
             return "allrecipes.paprikarecipes"
 
-    def get_generated_data(self, recipe: Recipe) -> GeneratedData:
+    def get_generated_data(
+        self, recipe: Recipe, *, budget: ExportBudget | None = None
+    ) -> GeneratedData:
         """Just to make testing easier and only have one method to mock in tests."""
-        cover_filename, cover_img = self.get_cover_img_as_base64_string(recipe=recipe)
-        dtnow = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        hash = secrets.token_hex(32)
-        return GeneratedData(cover_filename, cover_img, dtnow, hash)
-
-    def get_recipe_as_json_string(self, recipe: Recipe) -> str:
-        generated = self.get_generated_data(recipe=recipe)
-        ingredients_text = self.get_ingredients_text(recipe.ingredients)
-        recipe_as_json = self.template.render(
-            recipe=recipe,
-            localized_fallback=localized_fallback,
-            get_step_text=get_step_text,
-            dtnow=generated.dtnow,
-            cover_filename=generated.cover_filename,
-            hash=generated.hash,
-            cover_img=generated.cover_img,
-            ingredients_text=ingredients_text,
+        cover_filename, cover_img = self.get_cover_img_as_base64_string(
+            recipe=recipe, budget=budget
         )
-        recipe_as_json = self.invalid_control_chars.sub("", recipe_as_json)
-        recipe_as_json = self.unescaped_newline.sub(" ", recipe_as_json)
-        json.loads(recipe_as_json)  # check if valid json
-        return recipe_as_json
+        dtnow = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return GeneratedData(cover_filename, cover_img, dtnow)
 
-    def get_ingredients_text(self, ingredients: list[Ingredient]) -> str:
+    def get_recipe_as_json_string(
+        self, recipe: Recipe, *, budget: ExportBudget | None = None
+    ) -> str:
+        recipe.validate_scaled_quantities()
+        generated = (
+            self.get_generated_data(recipe=recipe, budget=budget)
+            if budget
+            else self.get_generated_data(recipe=recipe)
+        )
+        photo_bytes = (
+            base64.b64decode(generated.cover_img) if generated.cover_img else b""
+        )
+        photo_hash = _sha256_upper(photo_bytes) if photo_bytes else ""
+        photo_suffix = PurePath(generated.cover_filename or "").suffix.lower() or ".jpg"
+        document = {
+            "uid": paprika_uid(recipe.id.oid),
+            "name": localized_fallback(
+                recipe.localized_title, language=get_settings().kptncook_lang
+            )
+            or "",
+            "directions": "".join(
+                (get_step_text(step, language=get_settings().kptncook_lang) or "")
+                + "\n"
+                for step in recipe.steps
+            ),
+            "servings": str(recipe.servings),
+            "rating": 0,
+            "difficulty": "",
+            "ingredients": self.get_ingredients_text(
+                recipe.ingredients, servings=recipe.servings
+            ),
+            "notes": "",
+            "description": "",
+            "created": generated.dtnow,
+            "image_url": "",
+            "total_time": "",
+            "cook_time": ""
+            if recipe.cooking_time is None
+            else str(recipe.cooking_time),
+            "prep_time": str(recipe.preparation_time),
+            "source": "Kptncook",
+            "source_url": "",
+            "hash": "",
+            # Paprika 4 rejects a photo whose photo_hash is not the uppercase
+            # SHA-256 of the image bytes; photo names are UUID-based like its own.
+            "photo_hash": photo_hash,
+            "photos": [],
+            "photo": f"{paprika_uid(recipe.id.oid, 'cover')}{photo_suffix}"
+            if photo_bytes
+            else "",
+            "nutritional_info": "".join(
+                f"{nutrient}: {amount}\n"
+                for nutrient, amount in recipe.recipe_nutrition
+            ),
+            "photo_data": generated.cover_img or "",
+            "photo_large": None,
+            "categories": ["Kptncook"],
+        }
+        document["hash"] = _content_hash(document)
+        return json.dumps(document, ensure_ascii=False)
+
+    def get_ingredients_text(
+        self, ingredients: list[Ingredient], servings: int = 1
+    ) -> str:
         lines = []
         for group_label, group_ingredients in iter_ingredient_groups(ingredients):
             if group_label:
                 lines.append(f"{group_label}:")
             for ingredient in group_ingredients:
-                line = self.format_ingredient_line(ingredient)
+                line = self.format_ingredient_line(ingredient, servings)
                 if line:
                     lines.append(line)
         if not lines:
             return ""
-        return "\\n".join(lines) + "\\n"
+        return "\n".join(lines) + "\n"
 
-    def format_ingredient_line(self, ingredient: Ingredient) -> str:
+    def format_ingredient_line(self, ingredient: Ingredient, servings: int = 1) -> str:
         parts: list[str] = []
-        if ingredient.quantity:
-            parts.append(f"{ingredient.quantity:g}")
+        quantity = scale_quantity(ingredient.quantity, servings)
+        if quantity:
+            parts.append(format_quantity(quantity))
         if ingredient.measure:
             parts.append(ingredient.measure)
-        ingredient_name = (
-            localized_fallback(ingredient.ingredient.uncountable_title) or ""
-        )
-        if ingredient_name:
-            parts.append(ingredient_name)
+        name = ingredient_name(ingredient.ingredient, get_settings().kptncook_lang)
+        if name:
+            parts.append(name)
         return " ".join(part for part in parts if part).strip()
 
     def get_export_data(self, recipes: list[Recipe]) -> dict[str, str]:
-        export_data = dict()
         for recipe in recipes:
-            try:
-                recipe_as_json = self.get_recipe_as_json_string(recipe=recipe)
-                export_data[str(recipe.id.oid)] = recipe_as_json
-            except json.JSONDecodeError as e:
-                logger.warning("Could not parse recipe %s: %s", recipe.id.oid, e)
-        return export_data
+            recipe.validate_scaled_quantities()
+            validate_export_id(recipe.id.oid)
+        return {
+            str(recipe.id.oid): self.get_recipe_as_json_string(recipe)
+            for recipe in recipes
+        }
 
     def save_recipes(
         self, export_data: dict[str, Any], filename: str, directory: str
     ) -> str:
-        for id, recipe_as_json in export_data.items():
-            recipe_as_gz = os.path.join(directory, "recipe_" + id + ".paprikarecipe")
-            with gzip.open(recipe_as_gz, "wb") as f:
-                f.write(recipe_as_json.encode("utf-8"))
+        for identifier in export_data:
+            validate_export_id(identifier)
+
         filename_full_path = os.path.join(directory, filename)
-        gz_files = glob.glob(os.path.join(directory, "*.paprikarecipe"))
-        logger.debug("Paprika export files: %s", gz_files)
-        entries = [(Path(gz_file).name, Path(gz_file)) for gz_file in gz_files]
-        write_zip(Path(filename_full_path), entries)
+        archive_target = Path(filename_full_path)
+        sidecar_directory = Path(directory)
+        # Each staging directory shares a filesystem with its final targets.
+        with (
+            tempfile.TemporaryDirectory(dir=sidecar_directory) as member_dir,
+            tempfile.TemporaryDirectory(dir=archive_target.parent) as archive_dir,
+        ):
+            entries = []
+            for index, (identifier, recipe_as_json) in enumerate(export_data.items()):
+                name = f"recipe_{identifier}.paprikarecipe"
+                member = Path(member_dir) / str(index)
+                with member.open("wb") as staged:
+                    with gzip.GzipFile(
+                        filename=name, mode="wb", fileobj=staged
+                    ) as compressed:
+                        compressed.write(recipe_as_json.encode("utf-8"))
+                    staged.flush()
+                    os.fsync(staged.fileno())
+                entries.append((name, member))
+
+            archive = Path(archive_dir) / "archive.zip"
+            write_zip(archive, entries)
+            with archive.open("rb") as staged:
+                os.fsync(staged.fileno())
+
+            for name, member in entries:
+                member.replace(sidecar_directory / name)
+            archive.replace(archive_target)
+            try:
+                fsync_directory(archive_target.parent)
+                if entries and sidecar_directory != archive_target.parent:
+                    fsync_directory(sidecar_directory)
+            except BaseException as exc:
+                raise ExportPublicationUncertain(archive_target) from exc
         return filename_full_path
 
     def get_cover_img_as_base64_string(
-        self, recipe: Recipe
+        self, recipe: Recipe, *, budget: ExportBudget | None = None
     ) -> tuple[str | None, str | None]:
         cover = get_cover(image_list=recipe.image_list)
         if cover is None:
-            raise ValueError("No cover image found")
+            return None, None
         cover_url = recipe.get_image_url(api_key=get_settings().kptncook_api_key)
         if not isinstance(cover_url, str):
-            raise ValueError("Cover URL must be a string")
+            return None, None
         try:
-            response = httpx.get(cover_url, timeout=IMAGE_DOWNLOAD_TIMEOUT)
-            response.raise_for_status()
+            image_bytes = download_image(cover_url, budget=budget)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
-                title = localized_fallback(recipe.localized_title) or "kptncook-recipe"
+                title = (
+                    localized_fallback(
+                        recipe.localized_title, language=get_settings().kptncook_lang
+                    )
+                    or "kptncook-recipe"
+                )
                 logger.warning('Cover image for "%s" not found online any more.', title)
             else:
                 logger.error(
-                    "HTTP error while fetching cover image (%s): %s",
+                    "HTTP error while fetching cover image (%s)",
                     exc.response.status_code,
-                    exc,
                 )
             return None, None
-        return cover.name, base64.b64encode(response.content).decode("utf-8")
+        except httpx.RequestError:
+            logger.warning("Skipping cover image: download failed or exceeded limits")
+            return None, None
+        return cover.name, base64.b64encode(image_bytes).decode("utf-8")
 
     def asciify_string(self, s: str) -> str:
         return asciify_string(s)

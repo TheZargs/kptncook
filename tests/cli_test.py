@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 from importlib import import_module
@@ -12,7 +14,7 @@ from kptncook.config import Settings, SettingsError
 from kptncook.models import Recipe
 from kptncook.repositories import RecipeInDb
 from kptncook.services.repository import InvalidStoredRecipe, RepositoryRecipesResult
-from kptncook.services.workflows import SyncWithMealieResult
+from kptncook.services.workflows import MealieSyncFailure, SyncWithMealieResult
 
 
 runner = CliRunner()
@@ -52,10 +54,10 @@ def test_ls_alias_calls_list_recipes(monkeypatch):
 
 
 def test_search_by_id_share_url_handles_http_error(monkeypatch):
-    def fake_get(_url, **_kwargs):
+    def fake_get(*_args, **_kwargs):
         raise httpx.HTTPError("boom")
 
-    monkeypatch.setattr(kptncook.httpx, "get", fake_get)
+    monkeypatch.setattr(kptncook.httpx, "stream", fake_get)
 
     with pytest.raises(SystemExit):
         kptncook.search_kptncook_recipe_by_id(
@@ -142,6 +144,50 @@ def test_sync_with_mealie_command_smoke_renders_warning_summary(monkeypatch):
     assert "Created 2 recipes" in result.output
 
 
+@pytest.mark.parametrize("command", ["sync-with-mealie", "sync"])
+def test_sync_commands_report_failures_after_created_count(monkeypatch, command):
+    cli_module = import_module("kptncook.cli")
+    monkeypatch.setattr(cli_module, "save_todays_recipes_workflow", lambda: 0)
+    monkeypatch.setattr(
+        cli_module,
+        "sync_with_mealie_workflow",
+        lambda: SyncWithMealieResult(
+            created_count=1,
+            invalid_repository_entries=[
+                InvalidStoredRecipe(2, "broken", "steps: Field required")
+            ],
+            failed_recipes=[
+                MealieSyncFailure(
+                    recipe_id="recipe-1",
+                    recipe_name="Soup [red]",
+                    reason="HTTP 409: Recipe already exists",
+                ),
+                MealieSyncFailure(
+                    recipe_id="recipe-2",
+                    recipe_name="Salad",
+                    reason="ReadTimeout: outcome unknown. The next sync checks stored identity.",
+                ),
+            ],
+        ),
+    )
+
+    result = runner.invoke(cli_module.app, [command])
+
+    assert result.exit_code == 1
+    output = " ".join(result.output.split())
+    assert "Created 1 recipes" in output
+    assert "Warning:" in output
+    assert "broken: steps: Field required" in output
+    assert "Failed to sync 2 recipes" in output
+    assert "Soup [red]" in output
+    assert "recipe-1" in output
+    assert "Recipe already exists" in output
+    assert "Salad" in output
+    assert "recipe-2" in output
+    assert "next sync checks stored identity" in output
+    assert output.index("Created 1 recipes") < output.index("Failed to sync")
+
+
 def test_access_token_command_saves_token_without_printing_it(monkeypatch, tmp_path):
     cli_module = import_module("kptncook.cli")
     env_path = tmp_path / ".env"
@@ -175,6 +221,29 @@ def test_access_token_command_saves_token_without_printing_it(monkeypatch, tmp_p
     assert "secret-token-123" not in result.output
 
 
+def test_setup_is_registered_as_subcommand():
+    cli_module = import_module("kptncook.cli")
+
+    result = runner.invoke(cli_module.app, ["setup", "--help"])
+
+    assert result.exit_code == 0
+    assert "Interactive setup for kptncook configuration." in result.output
+
+
+def test_kptncook_setup_entrypoint_imports_without_cycle():
+    # The standalone `kptncook-setup` console script imports `kptncook_setup`
+    # before `kptncook`, which previously triggered a circular import. Use a
+    # fresh interpreter so the import order matches the entry point (in-process
+    # tests already have `kptncook` imported and cannot reproduce it).
+    result = subprocess.run(
+        [sys.executable, "-c", "import kptncook_setup; assert kptncook_setup.setup"],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_discovery_list_save_command_smoke_uses_service_result(monkeypatch, minimal):
     cli_module = import_module("kptncook.cli")
     recipe = RecipeInDb(date=date.today(), data=minimal)
@@ -186,7 +255,8 @@ def test_discovery_list_save_command_smoke_uses_service_result(monkeypatch, mini
         lambda *, list_type, list_id: [recipe],
     )
 
-    def fake_save_recipe_entries(recipes):
+    def fake_save_recipe_entries(recipes, *, expected):
+        assert expected == {}
         captured["recipes"] = recipes
         return len(recipes)
 
@@ -199,4 +269,55 @@ def test_discovery_list_save_command_smoke_uses_service_result(monkeypatch, mini
 
     assert result.exit_code == 0
     assert captured["recipes"] == [recipe]
-    assert "Added 1 recipes to local repository" in result.output
+    assert "Saved 1 recipes to local repository" in result.output
+
+
+def test_delete_malformed_identifier_reports_controlled_error(tmp_path, monkeypatch):
+    import json
+    from kptncook.repositories import RecipeRepository
+    from kptncook.services import repository
+
+    repo = RecipeRepository(tmp_path)
+    original = json.dumps(
+        [{"date": "2026-10-12", "data": {"_id": {"$oid": []}}}]
+    ).encode()
+    repo.path.write_bytes(original)
+    repo.backup_path.write_bytes(b"recovery")
+    monkeypatch.setattr(repository, "get_repository", lambda: repo)
+    result = runner.invoke(
+        import_module("kptncook.cli").app,
+        ["delete-recipes", "--oid", "valid", "--force"],
+    )
+    assert result.exit_code == 1
+    assert "record 1" in result.output
+    assert "invalid identifier" in result.output
+    assert "Traceback" not in result.output
+    assert repo.path.read_bytes() == original
+    assert repo.backup_path.read_bytes() == b"recovery"
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "https://mobile.kptncook.com/recipe/pinterest/Pancake",
+        "https://share.kptncook.com/Pancake",
+    ],
+)
+def test_search_by_id_refuses_malformed_known_share_url(monkeypatch, route):
+    from kptncook.services import workflows
+
+    def unexpected(*args, **kwargs):
+        pytest.fail(
+            "Malformed share URL must be refused before network or store access"
+        )
+
+    monkeypatch.setattr(workflows.httpx, "stream", unexpected)
+    monkeypatch.setattr(workflows, "_repository_id_map", unexpected)
+    result = runner.invoke(
+        import_module("kptncook.cli").app,
+        ["search-by-id", f"{route}/bad-leaf?Ab12Cd34"],
+    )
+
+    assert result.exit_code == 1
+    assert "Malformed recipe share URL" in result.output
+    assert "Ab12Cd34" not in result.output

@@ -5,15 +5,20 @@ from collections.abc import Callable
 from typing import NoReturn, Optional, ParamSpec, TypeVar
 
 import click
+import httpx
 import typer
 from rich import print as rprint
+from rich.markup import escape
 from rich.pretty import pprint
 from typer.main import get_command
 
-from kptncook.config import SettingsError, render_settings_error
-from kptncook.env import ENV_PATH, upsert_env_value
+from kptncook.api import ResponseShapeError
+from kptncook.config import SettingsError, get_settings, render_settings_error
+from kptncook.env import ENV_PATH, ConfigurationPublishedError, upsert_env_value
+from kptncook.http_errors import format_http_status_error, format_request_error
+from kptncook.markdown_exporter import DEFAULT_SERVINGS as DEFAULT_MARKDOWN_SERVINGS
 from kptncook.models import localized_fallback
-from kptncook.services.repository import InvalidStoredRecipe
+from kptncook.services.repository import InvalidStoredRecipe, RepositoryServiceError
 from kptncook.services.discovery import (
     DISCOVERY_LIST_TYPES_REQUIRE_ID,
     _extract_ingredient_id,
@@ -23,12 +28,14 @@ from kptncook.services.discovery import (
     normalize_ingredient_ids,
     normalize_tags,
 )
-from kptncook.services.repository import save_recipe_entries
+from kptncook.services.repository import list_repository_ids, save_recipe_entries
 from kptncook.services.workflows import (
+    MealieSyncProgress,
     UserFacingError,
     backup_kptncook_favorites as backup_kptncook_favorites_workflow,
     delete_recipes_by_selection,
     delete_repository_recipes,
+    export_recipes_to_markdown_result as export_recipes_to_markdown_workflow,
     export_recipes_to_paprika_result as export_recipes_to_paprika_workflow,
     export_recipes_to_tandoor_result as export_recipes_to_tandoor_workflow,
     get_discovery_list_recipes,
@@ -44,14 +51,22 @@ from kptncook.services.workflows import (
     search_recipe_by_id as search_recipe_by_id_workflow,
     sync_with_mealie_result as sync_with_mealie_workflow,
 )
+from kptncook.setup import setup as setup_command
 
-app = typer.Typer()
+# Typer releases up to at least 0.16 render frame locals in tracebacks by
+# default; locals can hold credentials, tokens and keyed URLs.
+app = typer.Typer(pretty_exceptions_show_locals=False)
+
+# Expose the standalone `kptncook-setup` entry point as a subcommand so guided
+# setup is reachable through the Docker entrypoint (`docker run ... kptncook
+# setup`), where only `kptncook` subcommands can be invoked.
+app.command(name="setup")(setup_command)
 P = ParamSpec("P")
 T = TypeVar("T")
 
 
 def _exit_with_error(message: str) -> NoReturn:
-    rprint(f"[red]{message}[/red]")
+    rprint(f"[red]{escape(message)}[/red]")
     sys.exit(1)
 
 
@@ -61,8 +76,18 @@ def _run_or_exit(func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     except SettingsError as exc:
         render_settings_error(exc)
         sys.exit(1)
-    except UserFacingError as exc:
+    except ConfigurationPublishedError as exc:
         _exit_with_error(str(exc))
+    except (UserFacingError, RepositoryServiceError, ResponseShapeError) as exc:
+        _exit_with_error(str(exc))
+    except httpx.HTTPStatusError as exc:
+        # Last line of defense: httpx names the request URL (with the kptnkey)
+        # in its exception text, so report only the status.
+        _exit_with_error(
+            format_http_status_error(exc.response, action="contacting the server")
+        )
+    except httpx.HTTPError as exc:
+        _exit_with_error(format_request_error(exc))
 
 
 def _print_repository_warnings(invalid_entries: list[InvalidStoredRecipe]) -> None:
@@ -150,10 +175,10 @@ def list_kptncook_dailies(
     zone: str | None = typer.Option(
         None, "--zone", help="Filter daily recipes by zone."
     ),
-    is_subscribed: bool | None = typer.Option(
-        None,
-        "--subscribed/--not-subscribed",
-        help="Filter daily recipes by subscription status.",
+    not_subscribed: bool = typer.Option(
+        False,
+        "--not-subscribed",
+        help="Send isSubscribed=false, as the free KptnCook app does.",
     ),
     save: bool = typer.Option(
         False,
@@ -165,35 +190,61 @@ def list_kptncook_dailies(
     """
     List daily recipes from the kptncook site.
     """
+    expected = _run_or_exit(list_repository_ids) if save else None
     recipes = _run_or_exit(
         list_dailies_workflow,
         recipe_filter=recipe_filter,
         zone=zone,
-        is_subscribed=is_subscribed,
+        is_subscribed=False if not_subscribed is True else None,
     )
     if not recipes:
         rprint("No recipes found.")
         return
     if save:
-        _run_or_exit(save_recipe_entries, recipes)
-        rprint(f"Added {len(recipes)} recipes to local repository")
+        _run_or_exit(save_recipe_entries, recipes, expected=expected)
+        rprint(f"Saved {len(recipes)} recipes to local repository")
         return
     for recipe in recipes:
         pprint(recipe)
 
 
 @app.command(name="sync-with-mealie")
-def sync_with_mealie():
+def sync_with_mealie() -> None:
     """
     Sync locally saved recipes with mealie.
     """
-    result = _run_or_exit(sync_with_mealie_workflow)
+    try:
+        result = _run_or_exit(sync_with_mealie_workflow)
+    except KeyboardInterrupt as exc:
+        progress = getattr(exc, "mealie_sync_progress", None)
+        if isinstance(progress, MealieSyncProgress):
+            typer.echo(
+                f"Mealie sync interrupted. Confirmed creations: {progress.created_count}. "
+                f"Failed attempts: {progress.failed_count}.",
+                err=True,
+            )
+            if progress.unverified_recipe_id is not None:
+                typer.echo(
+                    f"Unverified Mealie import for recipe {progress.unverified_recipe_id}. "
+                    "The next sync checks the remote inventory before creating recipes.",
+                    err=True,
+                )
+        raise
     _print_repository_warnings(result.invalid_repository_entries)
     rprint(f"Created {result.created_count} recipes")
+    if result.failed_recipes:
+        rprint(f"[red]Failed to sync {len(result.failed_recipes)} recipes:[/red]")
+        for failure in result.failed_recipes:
+            detail = f"{failure.recipe_name} ({failure.recipe_id}): {failure.reason}"
+            rprint(f"[red]- {escape(detail)}[/red]")
+    if result.cleanup_warning:
+        rprint(f"[yellow]{escape(result.cleanup_warning)}[/yellow]")
+    if result.failed_recipes or result.cleanup_warning:
+        sys.exit(1)
 
 
 @app.command(name="sync")
-def sync():
+def sync() -> None:
     """
     Fetch recipes for today from api, save them to disk and sync with mealie
     afterwards.
@@ -209,7 +260,10 @@ def backup_kptncook_favorites():
     """
     result = _run_or_exit(backup_kptncook_favorites_workflow)
     rprint(f"Found {result.favorite_count} favorites")
-    rprint(f"Added {result.saved_count} recipes to local repository")
+    rprint(f"Saved {result.saved_count} recipes to local repository")
+    if result.cleanup_warning:
+        rprint(f"[yellow]{escape(result.cleanup_warning)}[/yellow]")
+        raise typer.Exit(code=1)
 
 
 @app.command(name="kptncook-access-token")
@@ -220,6 +274,8 @@ def get_kptncook_access_token():
     access_token = _run_or_exit(get_kptncook_access_token_workflow)
     try:
         upsert_env_value(ENV_PATH, "KPTNCOOK_ACCESS_TOKEN", access_token)
+    except ConfigurationPublishedError as exc:
+        _exit_with_error(str(exc))
     except OSError as exc:
         _exit_with_error(f"Could not save KPTNCOOK_ACCESS_TOKEN to {ENV_PATH}: {exc}")
     rprint("[green]✓ Access token retrieved successfully.[/green]")
@@ -234,7 +290,12 @@ def list_recipes():
     result = _run_or_exit(load_kptncook_recipes_from_repository)
     _print_repository_warnings(result.invalid_entries)
     for num, recipe in enumerate(result.recipes):
-        title = localized_fallback(recipe.localized_title) or "Unknown title"
+        title = (
+            localized_fallback(
+                recipe.localized_title, language=get_settings().kptncook_lang
+            )
+            or "Unknown title"
+        )
         rprint(num, title, recipe.id.oid)
 
 
@@ -302,14 +363,15 @@ def list_discovery_list(
     """
     try:
         list_type = normalize_discovery_list_type(list_type)
+        list_id = normalize_discovery_list_id(list_id)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    list_id = normalize_discovery_list_id(list_id)
     if list_type in DISCOVERY_LIST_TYPES_REQUIRE_ID and list_id is None:
         raise typer.BadParameter(
             "list-id is required when list-type is curated or automated"
         )
 
+    expected = _run_or_exit(list_repository_ids) if save else None
     recipes = _run_or_exit(
         get_discovery_list_recipes, list_type=list_type, list_id=list_id
     )
@@ -318,8 +380,8 @@ def list_discovery_list(
         return
 
     if save:
-        _run_or_exit(save_recipe_entries, recipes)
-        rprint(f"Added {len(recipes)} recipes to local repository")
+        _run_or_exit(save_recipe_entries, recipes, expected=expected)
+        rprint(f"Saved {len(recipes)} recipes to local repository")
         return
 
     for recipe in recipes:
@@ -373,14 +435,15 @@ def list_recipes_with_ingredients(
     if not ids:
         _exit_with_error("Please provide one or more non-empty --ingredient-id values.")
 
+    expected = _run_or_exit(list_repository_ids) if save else None
     recipes = _run_or_exit(get_recipes_with_ingredients, ids)
     if not recipes:
         rprint("No recipes found.")
         return
 
     if save:
-        _run_or_exit(save_recipe_entries, recipes)
-        rprint(f"Added {len(recipes)} recipes to local repository")
+        _run_or_exit(save_recipe_entries, recipes, expected=expected)
+        rprint(f"Saved {len(recipes)} recipes to local repository")
         return
 
     for recipe in recipes:
@@ -406,14 +469,15 @@ def list_onboarding_recipes(
     if not tag_list:
         _exit_with_error("Please provide one or more non-empty --tag values.")
 
+    expected = _run_or_exit(list_repository_ids) if save else None
     recipes = _run_or_exit(get_onboarding_recipes, tag_list)
     if not recipes:
         rprint("No onboarding recipes found.")
         return
 
     if save:
-        _run_or_exit(save_recipe_entries, recipes)
-        rprint(f"Added {len(recipes)} recipes to local repository")
+        _run_or_exit(save_recipe_entries, recipes, expected=expected)
+        rprint(f"Saved {len(recipes)} recipes to local repository")
         return
 
     for recipe in recipes:
@@ -462,13 +526,20 @@ def delete_recipes(
         if recipe is None:
             rprint(f"- {oid}")
             continue
-        title = localized_fallback(recipe.localized_title) or "Unknown title"
+        title = (
+            localized_fallback(
+                recipe.localized_title, language=get_settings().kptncook_lang
+            )
+            or "Unknown title"
+        )
         rprint(f"- {title} ({oid})")
 
     if not force and not typer.confirm("Delete these recipes from local storage?"):
         _exit_with_error("Aborted.")
 
-    deleted, missing = _run_or_exit(delete_repository_recipes, result.to_delete_ids)
+    deleted, missing = _run_or_exit(
+        delete_repository_recipes, result.to_delete_ids, expected=result.expected
+    )
     if missing:
         rprint("Some recipes were not found: " + ", ".join(missing))
     rprint(f"Deleted {len(deleted)} recipes.")
@@ -481,7 +552,10 @@ def search_kptncook_recipe_by_id(id_: str):
     """
     result = _run_or_exit(search_recipe_by_id_workflow, id_)
     rprint(result.id_type, result.id_value)
-    rprint(f"Added recipe {result.id_type} {result.id_value} to local repository")
+    rprint(f"Saved recipe {result.id_type} {result.id_value} to local repository")
+    if result.cleanup_warning:
+        rprint(f"[yellow]{escape(result.cleanup_warning)}[/yellow]")
+        raise typer.Exit(code=1)
 
 
 OptionalId = Optional[str]
@@ -510,4 +584,29 @@ def export_recipes_to_tandoor(_id: OptionalId = typer.Argument(None)):
     rprint(
         "\n The data was exported to '%s'. Open the export file with Tandoor.\n"
         % ", ".join(result.filenames)
+    )
+
+
+@app.command(name="export-recipes-to-markdown")
+def export_recipes_to_markdown(
+    _id: OptionalId = typer.Argument(None),
+    servings: int = typer.Option(
+        DEFAULT_MARKDOWN_SERVINGS,
+        "--servings",
+        "-s",
+        min=1,
+        help=(
+            "Scale ingredient quantities to this many servings. Recipes with a "
+            "fixed portion count (e.g. a batch of cookies) always use that count."
+        ),
+    ),
+):
+    """
+    Export one recipe or all recipes to Markdown files.
+    """
+    result = _run_or_exit(export_recipes_to_markdown_workflow, _id, servings)
+    _print_repository_warnings(result.invalid_repository_entries)
+    rprint(
+        "\n %d recipe(s) were exported as Markdown to:\n %s\n"
+        % (len(result.filenames), "\n ".join(result.filenames))
     )

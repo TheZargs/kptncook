@@ -1,6 +1,641 @@
 Unreleased
 ==========
 
+### Security
+- Update the notebook Mistune lock to 3.3.4 for CVE-2026-97698 and
+  CVE-2026-97699, keeping the frozen runtime/development dependency audit clean.
+
+### Fixes
+- Make Paprika exports importable by Paprika 4, which refused them as an
+  invalid file: recipe `uid`s are now stable uppercase UUIDs derived from the
+  KptnCook ID, `photo_hash` is the uppercase SHA-256 of the cover image bytes,
+  photo names are UUID-based, and the recipe `hash` is computed from the
+  content (excluding the export time in `created`). `description` and
+  `total_time` are now included as empty strings, and `image_url` is an empty
+  string instead of `null`; `photo_large` stays `null`.
+  Migration: recipes imported into Paprika from earlier kptncook exports carry
+  the old OID-based `uid`, so they appear once more as duplicates when a new
+  export is imported. From then on, re-importing an export replaces the recipe
+  in Paprika with the same `uid`, including edits made in Paprika.
+- Stage, link and sync exports in the same open directory. Report destination
+  movement after linking and preserve the export in the original directory.
+  A platform without directory-relative linking reports that, not missing
+  hard-link support.
+- Abort export publication if the source changes during the copy and preserve
+  a source replacement encountered during post-publication cleanup.
+- Preserve the previous recovery backup when a save batch matches the current
+  recipe store. Save counts include recipes already present in the store.
+- Report confirmed Mealie creations, failed attempts and any unverified import
+  when Ctrl-C interrupts a sync, preserving the interrupt.
+- Reject unpaired Unicode surrogates in recipe keys and values before
+  repository writes or file exports.
+- Refuse nonfinite numbers in nested recipe data on repository reads and before
+  writes can replace the recipe store or rotate its recovery backup.
+- Omit unnamed Tandoor main ingredients and empty ingredient groups, and log
+  the source row and recipe ID for each omission.
+- Preserve the Paprika archive receipt or original export error when temporary
+  staging cleanup fails, and log a cleanup warning.
+- Verify recipe store and backup staging file ownership before replacement
+  or cleanup, preserving substituted files.
+- Abort incomplete recipe backup staging writes before replacing the recovery
+  backup or primary store.
+- Skip malformed recipe summary ID values and use valid sibling aliases when
+  building recipe search payloads.
+- Reject malformed identifiers on recognized recipe share routes and report
+  the invalid link in the CLI.
+- Use the final path identifier in recognized KptnCook recipe share URLs,
+  including mobile links with short slugs.
+- Find recipes under later discovery aliases when an earlier list is empty in
+  the same nested wrapper.
+- Warn when a Mealie PATCH response fails to confirm step image attachments,
+  preserving the imported recipe without replaying the PATCH.
+- Use downloaded image signatures for Mealie step asset extensions and
+  multipart filenames, skipping unsupported images with a warning.
+- Enforce Mealie inventory deadlines while streaming pages and sync details,
+  closing expired responses before any sync writes.
+- Share one Mealie sync inventory deadline from the first recipe page through
+  the last detail read.
+- Attempt each KptnCook recipe ID at most once per Mealie sync, keeping failed
+  or unknown outcomes separate from confirmed creations.
+- Stream Mealie inventory pages with per-page and cumulative byte limits,
+  refusing oversized listings before they can drive creates.
+- Refuse incomplete sibling staging copies before publishing recipe exports,
+  preserving existing files.
+- Abort recipe archive export on incomplete ZIP writes, including exports
+  without a batch budget. Paprika's budgeted gzip members use the same check.
+- Refuse incomplete recipe store staging writes and preserve both the current
+  store and its recovery backup.
+- Stop configuration updates when the initial `.env` staging write is incomplete,
+  preserving the previous file.
+- Try the recipe cover when the final step image is unusable in Markdown
+  exports. Each distinct image is tried once within the shared batch allowance.
+- Use the downloaded JPEG, PNG or WebP signature for Markdown image filenames
+  and omit images with unrecognized signatures.
+- Index Mealie organizer IDs per matching name to avoid repeated scans of large
+  duplicate-name inventories.
+- Refuse short Markdown image and note staging writes, preserving completed
+  exports and cleaning up the failed recipe's image.
+- Require a confirmed Mealie unit, food or tag ID before archive import. Check
+  the inventory once if the create reply omits the ID.
+- Set the Mealie cover extension from the downloaded JPEG, PNG or WebP
+  signature and skip covers with unrecognized formats.
+- Deduplicate normalized Markdown recipe tags while keeping their display order.
+- Write an empty YAML tag list in Markdown exports when no display tags remain.
+- Recover interrupted release preparation on retry and preserve conflicting edits.
+- Sync release file directories after renames and report uncertain durability.
+- Reject incomplete release staging and changelog recovery writes.
+- Verify final export links after a filesystem error and keep Markdown assets
+  when note publication cannot be confirmed.
+- Preserve recipe image transfer results and report response and client close
+  failures separately.
+- Refuse recipe image bodies whose declared size exceeds the remaining export
+  asset allowance before downloading them.
+- Report oversized integers rejected by the recipe repository JSON decoder as
+  invalid JSON without exposing the value.
+- Recheck the recipe repository writer lock before publishing the backup and
+  primary, and stop publication when the lock has been replaced.
+- Close the recipe repository lock descriptor if stream setup fails and report
+  the original failure as a repository lock error.
+- Reject incomplete recipe repository reads before parsing JSON, while
+  preserving complete snapshots across atomic replacement.
+- Use one settings snapshot per Mealie recipe conversion, including translations,
+  ingredient grouping and image URL preparation.
+- Omit local exception messages from Mealie batch sync results and logs while
+  retaining the exception class and recipe identity.
+- Reject short dotenv reads and detected in-place edits before parsing and
+  preserve complete reads across atomic replacement.
+- Skip the permission fix-up on dotenv files that are already owner-only, so
+  writers do not touch a freshly published file that readers may be checking.
+- Retry a settings load whose failure was superseded by a cache clear, or
+  return the settings already cached by another caller.
+- Prevent in-flight settings loads from republishing values after a cache clear.
+- Apply the regular-file and 64 KiB UTF-8 checks to runtime dotenv reads.
+- Preserve the changelog's line-ending style during release preparation.
+- Keep the Mealie sync receipt or original error when local lock release fails.
+- Preserve the favorites backup receipt or the original backup error when
+  logging a client cleanup warning fails.
+- Keep the original error when a recipe or discovery read and client close
+  both fail. Report standalone close failures with a short CLI error.
+- Keep the `search-by-id` receipt or its original error when closing the
+  KptnCook client fails.
+- Show discovery list and popular ingredient IDs from later aliases when a
+  preferred alias resolves to null.
+- Show discovery lists and quick-search entries from the first nonempty alias
+  in the same response object, even when an earlier alias is empty.
+- Apply the 365-day duration limit to both step timer endpoints during recipe
+  validation.
+- Recover recipe labels and step units from later legacy variants when an
+  earlier variant has no usable translation.
+- Bound release metadata reads to regular files of at most 1 MiB in release
+  preparation and notes generation.
+- Recover from Ctrl-C during release preparation by restoring the changelog
+  after a partial publication and keeping both files after a completed one.
+- Reject incompatible popular ingredient responses with a short error while
+  accepting empty lists and supported wrappers.
+- Translate unreadable discovery screen replies to the standard user-facing
+  response error in the discovery workflow.
+- Preserve a valid KptnCook access token or the original login error when
+  closing the login client fails.
+- Continue Mealie sync and retain its created count, recipe failures and cleanup
+  warning if a logging handler fails.
+- Skip empty recipe image responses and responses with invalid, oversized, or
+  mismatched declared lengths while retaining the recipe text.
+- Connect directly to allowed recipe image hosts and ignore HTTPX proxy and CA
+  settings from the environment.
+- Preserve first-occurrence source tag order when substituting Mealie tag IDs
+  for archive imports.
+- Keep the Mealie import receipt and continue with later step images when
+  logging an optional media warning fails.
+- Sync the recipe store's parent directory links before the first publication,
+  including when retrying in a directory created by a failed attempt.
+  Unreadable pre-existing ancestors, such as traverse-only home directories,
+  are skipped.
+- Preserve the directory sync outcome when closing its read-only descriptor
+  fails after publishing a file.
+- Derive the API request's Host header from the admitted URL, overriding
+  caller-provided Host values and injected HTTPX defaults.
+- Preserve the operation error when an owned HTTP client also fails to close,
+  and log a short cleanup warning without exception details.
+- Keep published Markdown notes and images in the export receipt when staging
+  directory cleanup fails, and continue the batch with a separate warning.
+- Serialize direct repository backups with writes so an older snapshot cannot
+  overwrite a writer's newer recovery backup.
+- Return valid stored recipes even when logging a skipped row fails.
+- Reject conflicting labels for the same ingredient group key, preserving group
+  order for overrides and repeated identical labels.
+- Report malformed responses for today's recipe list as short errors and stop
+  sync before writing to the recipe store.
+- Preserve saved favorites backup counts and primary errors when client cleanup
+  fails, with a short warning that omits exception details.
+- Refuse unsupported dailies response envelopes and whole lists containing
+  non-object entries. Continue accepting empty recipe lists.
+- Use one local import date per resolved search response, even across midnight.
+- Deduplicate exact Tandoor keyword names across the default keyword, active
+  tags, and recipe type while preserving first-seen order.
+- Keep a published Tandoor archive in the export receipt and warn if temporary
+  directory cleanup fails.
+- Use the batch start date in every Markdown note, even when export crosses
+  midnight.
+- Encode Markdown notes once and stage the same UTF-8 bytes charged to the
+  output allowance.
+- Save guided setup's password-manager command overrides together and use the
+  saved command pair when retrieving credentials.
+- Preserve an API key initialized by a concurrent guided setup and report when
+  the key is already set.
+- Preserve export results and Markdown image references when a cleanup warning
+  cannot be logged.
+- Skip partial and other unexpected image responses before reading or staging
+  image bytes, preserving the recipe text.
+- Stage the legacy Paprika archive and its sidecars before replacing any
+  output, preserving the previous bundle when preparation fails.
+- Skip blank translations when choosing discovery list titles and quick-search
+  labels so populated fallback translations can be shown.
+- Skip blank quick-search aliases so later populated labels can be shown, and
+  omit quick-search entries with no usable label.
+- Refuse discovery screens with Unicode surrogate code points in displayed
+  fields before formatting, with a short error.
+- Refuse API base URLs with a query or fragment before sending requests and
+  preserve reverse-proxy path prefixes when building Mealie endpoints.
+- Refuse nonfinite numbers, including float overflow, in Mealie control replies
+  before using them for follow-up writes or accepting an update receipt.
+- Skip whitespace-only recipe translations during language fallback and retain
+  surrounding whitespace on the chosen text.
+- Refuse recipe batches with Unicode surrogate code points in keys or values
+  before building recipe models or starting an export.
+- Apply explicit wrapper timeouts to borrowed HTTPX clients while preserving
+  per-request overrides and inherited timeouts when the wrapper has no policy.
+- Resolve missing recipe query defaults from one settings snapshot per request.
+- Read the configured API key immediately before guided login and refuse to save
+  the resulting access token if the key changes before publication.
+- Refuse credential updates whose serialized configuration exceeds 64 KiB,
+  preserving the previous readable file and its permissions.
+- Charge actual path-backed ZIP member bytes before compression and discard the
+  staged archive when a growing file exhausts the output-work allowance.
+- Stop consuming a Markdown recipe iterable as soon as it exceeds the batch
+  count limit, before creating export directories or downloading images.
+- Use the recipe cover in Markdown exports when the final step has no image URL.
+- Sync the Markdown asset directory after rolling back an asset for a failed
+  note and warn about uncertain cleanup while preserving the note failure.
+
+0.0.42 - 2026-11-17
+===================
+
+### Security
+- Report failed KptnCook requests in `kptncook-today`, `save-todays-recipes` and
+  `sync` as short status/category errors instead of tracebacks that printed the
+  request URL with the `kptnkey`; the CLI boundary also turns any other
+  unhandled HTTP error into a value-free message. Disable traceback locals for
+  both Typer apps, since Typer up to at least 0.16 shows them by default, and
+  require `typer >= 0.6`, the first release that accepts that setting.
+
+0.0.41 - 2026-11-17
+===================
+
+### Tests
+- Add an offline composed export journey covering reordered ingredient groups,
+  localized labels, duplicate IDs, serving counts and step associations through
+  native Mealie ZIP import and Tandoor, Paprika and Markdown file exports.
+
+### Fixes
+- Bound file publication to 16 sequential and four random no-clobber names, with
+  an actionable refusal after 20 collisions and unchanged durability receipts.
+- Limit each file-export batch to 100 MiB of received assets and 256 MiB of
+  cumulative output work, charging before retention/writes and preserving
+  completed exports on refusal. Paprika reports all staged recipes as unpublished
+  until its single archive completes; no partial final archive is exposed.
+- Preserve small nonzero ingredient amounts and all admitted decimal places in
+  Markdown/Paprika, and share nonempty ingredient-title fallback across file
+  exporters so empty translations cannot hide a resolvable food name.
+- Retain Tandoor and Markdown partial-batch receipts in library errors and CLI
+  diagnostics: completed notes/archives/assets, failed recipe, untouched count
+  and separately identified durability-uncertain current publications.
+- Sync the credential file's parent with the shared portability policy. Report
+  uncertain durability after publication in setup, token refresh and first-run
+  scaffolding, preserving complete private credentials without exposing values.
+- Keep settings diagnostics bounded and free of rejected credential values and
+  validator context; hide inputs in validation exception formatting and avoid
+  retaining raw validation errors in user-facing exception chains.
+- Preserve completed Mealie sync counts and primary failures when closing the
+  client fails; report a separate cleanup warning without rollback or replay.
+- Deduplicate large delete selections with linear membership work, preserving
+  preview order, diagnostics and confirmed-record comparison.
+- Bind archive receipt slugs to fetched recipe slugs and valid server IDs before
+  media writes; preserve imported identity after mismatched step PATCH replies.
+- Retire cached organizer inventories after recipe creation failures so later
+  independent recipes refresh stale IDs, without replaying an ambiguous import.
+- Reject ambiguous source API JSON members and nonfinite constants before token,
+  recipe and discovery interpretation, with private fixed decoder diagnostics.
+- Bound recipe counts, per-recipe nesting, value/key work and text, and batch
+  totals sized to the 64 MiB store limit before source and restored recipe model
+  construction; refuse whole batches on overflow.
+- Bound discovery-screen leaf lists to 4,096 combined raw entries and 262,144
+  output text characters before summary construction; refuse the whole screen
+  on overflow without partial results.
+- Filter stored OID/UID identities before constructing full recipe models for
+  selected lookups and exports. Read one raw snapshot, retain matching invalid
+  record positions and duplicate-selection errors, and leave unrelated recipe
+  diagnostics to full listings/exports.
+- Compare deletion selections with their previewed store records under the writer
+  lock. Refuse changed selections atomically, including with `--force`, while
+  preserving unrelated updates and idempotent missing-ID handling.
+- Keep ingredient grouping membership work linear while preserving configured and
+  first-seen group order. Expand repeated Mealie step ingredient IDs only once,
+  preserving every distinct row reference without repeated temporary lists.
+- Escape source HTML metacharacters in Markdown, Tandoor and Mealie step text
+  before inserting timer representations; preserve plain-text Paprika directions.
+  Escaping covers whole steps, including source code spans (documented limitation).
+- Sync export directories after final links and Markdown asset directories before
+  publishing their referring notes. Report uncertain durability after publication
+  without deleting visible notes or their assets.
+- Keep complete comma-separated ingredient preparation notes in Mealie payloads.
+- Limit legacy Paprika helper archives to exactly the requested recipe members,
+  preserving unrelated files when reusing an export directory.
+- Report real repository directory-sync failures with accurate publication
+  outcomes; block primary replacement on backup failure and preserve visible
+  data after a late failure with uncertain durability.
+- Fence network refresh publication against pre-fetch local records under the
+  writer lock; refuse entire conflicting batches while merging disjoint IDs.
+- Refuse duplicate members in local store JSON before model validation, including
+  escaped keys, without exposing source values or changing recovery snapshots.
+- Bound repository writer lock admission to 30 seconds; report busy contention
+  and retain stable lock identity checks and read-only access.
+- Update the notebook Tornado lock to 6.6.1 for CVE-2026-126347, keeping the
+  frozen runtime/development dependency audit clean.
+- Refuse duplicate members in Mealie control JSON, including nested and escaped
+  identity/instruction keys, with value-free domain errors before follow-ups.
+- Bound discovery-screen searches with iterative depth/work admission and cycle
+  detection; refuse malformed screens without rendering a partial listing.
+- Admit Mealie sync locks without following links or blocking on special files;
+  require a private regular single-link inode and verify its name after locking.
+- Re-read Mealie recipe identity and complete instructions after step asset
+  uploads; skip stale enrichment instead of overwriting concurrent edits.
+- Serialize release preparations with a bounded stable lock, verify source
+  generations before publication, and preserve competing changelog edits with
+  a named recovery copy when compensation conflicts.
+- Bind release version edits to TOML `project.version`, preserving surrounding
+  text/comments and refusing unsupported layouts before changing either file.
+- Keep API client requests on their configured origin, reject URL userinfo,
+  and disable automatic redirects even on injected HTTPX pools so credentials
+  cannot be forwarded to a second origin.
+- Validate returned and directly supplied auth tokens before persistence or
+  client state changes: 1–8,192 visible ASCII characters, unchanged on success.
+  Preserve previous credentials/cache on refusal; blank optional configured
+  KptnCook tokens remain unset.
+- Bound iterative favorites/discovery envelope searches to 16 dictionary levels
+  and 4,096 visited-value/key-probe operations, with cycle detection and no
+  backup writes on refusal; preserve list precedence and empty-list behavior.
+- Admit credential lock files without following links or blocking on special
+  files; require a regular single-link file and recheck its named identity
+  after acquisition, preserving resolved `.env` symlinks.
+- Limit setup and credential-update reads to regular UTF-8 files of at most
+  64 KiB; refuse corrupt or unreadable sources without replacing credentials.
+- Bound competing credential-writer lock waits to 30 seconds and release
+  handles on timeout or interruption; retry after the current writer finishes.
+- Report refused stored tokens, login replies and recipe-list envelopes as
+  short value-free CLI errors instead of tracebacks; `kptncook-access-token`
+  logs in without the stored token so it can replace an invalid one. Guided
+  setup reports a busy configuration once instead of waiting a second time.
+- Close the guided setup authentication client on success and every failure,
+  including malformed replies; save only a complete nonempty string token and
+  preserve prior credentials when acquisition fails.
+- Refuse nonfinite scaled ingredient quantities during recipe admission and
+  export preflight, including step ingredients and Markdown serving overrides;
+  preserve existing exports and ordinary zero/missing/fractional quantities.
+- Bind recovery backups to the bounded primary snapshot read for each mutation;
+  refuse changed source generations before publication instead of reopening an
+  unchecked source path. Direct backup calls use the same file admission.
+  Read-only access keeps returning the complete generation it opened while a
+  cooperating writer atomically replaces the store.
+- Admit repository mutation locks through nonblocking, no-follow descriptor opens;
+  refuse special files and replaced lock identities without changing store or backup.
+- Preserve unresolved `<timer>` instructions and punctuation in every export,
+  including when a timer entry exists but contains no duration. Markdown,
+  Tandoor and Mealie write them as a visible `` `<timer>` `` code span.
+- Limit title-derived export filenames to 240 UTF-8 bytes, reserving space for
+  complete ID/counter suffixes and extensions while keeping no-clobber publication.
+  Retain full titles in recipe content, including Markdown's `title` front matter.
+- Validate discovery list types and opaque list IDs consistently in the CLI and
+  public client before authenticated requests; percent-encode admitted IDs.
+- Refuse cyclic or overdeep recipe identifier wrappers with a bounded error
+  before resolution or favorites backup writes, retaining supported shapes.
+- Resolve share URLs from streamed headers only, close unused bodies, and refuse
+  replies observed after the 15-second acquisition budget before recipe lookup.
+- Bound competing Mealie sync lock waits to 30 seconds. Busy/interrupted runs
+  close the client without reading or writing recipes; a later sync can retry.
+  Locking failures other than contention are reported as lock errors, not busy.
+
+0.0.40 - 2026-11-13
+===================
+
+### Security
+- Update locked notebook dependency SoupSieve from 2.9 to 4.1 for
+  CVE-2026-126190, retaining Beautiful Soup 4.14.3. Notebook tooling now requires
+  Python 3.11.5+ to match SoupSieve; the recipe client still supports Python 3.10+.
+  Cover ordinary selectors and deeply nested HTML with a bounded regression test.
+- Redact secrets in httpx and httpcore log records. When logging is enabled,
+  httpx's `HTTP Request: GET <url>` lines carried the `kptnkey` of KptnCook
+  API and image URLs. Query values such as `kptnkey`, `token` and `api_key`,
+  credentials in URLs and the values of headers such as `Authorization`,
+  `Token` and `Cookie` are now replaced with `[REDACTED]` before any handler
+  sees the record. Requests are unchanged.
+
+### Documentation
+- Add the `just clean-build` and `uv build` steps before `uv publish` to the
+  release process, so a release never re-uploads the previous version's files.
+
+0.0.39 - 2026-11-09
+===================
+
+### Fixes
+- Allow recipe images on `images.kptncook.com` by default again. Since 0.0.38
+  they were skipped as "not on an allowed image host", so Mealie imports and
+  exports lost their images unless the host was added to
+  `KPTNCOOK_IMAGE_HOSTS` (#91, thanks @roundabout5150).
+
+0.0.38 - 2026-11-08
+===================
+
+### Tests
+- Cover discovery and popular-ingredient CLI output, ingredient/onboarding
+  selection and explicit saves, and Paprika/Tandoor/Markdown command dispatch,
+  destinations, repository warnings and failure exits with synthetic workflows.
+  Keep output assertions independent of terminal width and error coloring.
+
+### Security
+- Attach the KptnCook API key only to HTTPS image URLs on KptnCook's image CDN
+  or a host listed in the new `KPTNCOOK_IMAGE_HOSTS` setting, and check every
+  redirect target before requesting it. Images from other recipe URLs are
+  skipped without logging the URL or key. Mealie covers are now downloaded by
+  kptncook and uploaded, instead of asking Mealie to fetch the keyed URL.
+- Audit the frozen runtime and development graph in CI with pinned pip-audit;
+  document the identical local command and coverage.
+- Refresh notebook/build tooling to setuptools 84.2.1 and Tornado 6.6.
+  JupyterLab now installs on Python 3.11+ because the fixed Tornado drops 3.10;
+  the recipe client and other development tools retain Python 3.10 support.
+
+### Fixes
+- Require every Mealie recipe detail read during sync to match its inventory
+  row's server ID and requested slug. A mismatched or concurrently renamed
+  recipe stops the sync before any write instead of silently replacing an
+  imported identity and creating a duplicate.
+- Refuse a recipe whose unit, food or tag name matches several existing Mealie
+  organizers with different IDs (for example tags `Vegan` and `vegan`) before
+  any write, instead of silently picking one by server order.
+- Read Mealie's unit, food and tag inventories once per sync and reuse them,
+  updated with this sync's own creates, instead of rereading every inventory
+  for every created recipe.
+- Publish complete export archives and Markdown notes atomically without
+  overwriting existing files; finish Markdown assets before publishing notes.
+  Fail safely if the destination filesystem does not support hard links.
+- Serialize and compress Paprika exports one recipe at a time instead of
+  retaining all cover images and recipe JSON in memory.
+- Refuse repository writes exceeding the shared 64 MiB UTF-8 read limit before
+  updating the primary or backup; retain both snapshots and explain recovery.
+- Validate whole-recipe durations as strict nonnegative integer minutes, capped
+  at 365 days; preserve unknown cooking time and explicit zero across exporters,
+  including Paprika.
+- Validate Mealie slugs before authenticated recipe routes and require unique,
+  exact instruction correspondence before attaching step images; retain imported
+  text and omit ambiguous optional media with a bounded warning.
+- Limit shared HTTP diagnostics to status/action, static transport categories
+  and allowlisted bounded JSON details; omit credential-bearing exceptions and
+  arbitrary bodies, and escape error markup at CLI/setup boundaries.
+- Preflight portable recipe-ID filename components before any local export
+  write; retain Paprika text recipes when covers are missing or ambiguous.
+- Compose authenticated image queries correctly and export Markdown images as
+  bounded local relative assets, omitting unavailable images without exposing
+  API keys or signed URLs in notes or asset filenames.
+- Normalize recipe aliases on copied mappings, leaving caller-owned payloads
+  unchanged even after failed validation; prefer the configured language across
+  recipe text in all exporters with a consistent fallback order.
+- Reject non-finite ingredient quantities, invalid timer bounds/ranges and
+  nonpositive or coerced serving counts at model admission; retain max-only
+  and ranged timers in Markdown.
+- Bound regular-file store reads to 64 MiB, refuse corrupt UTF-8 through the
+  repository/service error boundary, and deduplicate library deletion requests.
+- Resolve local single-recipe Paprika, Tandoor and Markdown exports by stored
+  short UID as well as OID, preserving missing/ambiguous selection errors.
+- Preserve explicit portion counts across all exporters, with a two-portion
+  fallback.
+- Quote Markdown front-matter strings so tags and URLs retain punctuation and
+  newlines without changing YAML structure.
+- Close workflow-owned KptnCook clients after login, today/dailies, discovery,
+  onboarding, ingredient queries and recipe search, including processing failures.
+- Scale ingredient quantities in every exporter to the serving count it writes.
+  KptnCook stores quantities per serving, so Paprika, Tandoor, Mealie and
+  Markdown exports listed single-serving amounts under two (or the fixed)
+  portions. Batch recipes such as cookies now list the whole batch, and
+  `export-recipes-to-markdown --servings N` picks the Markdown serving count
+  for standard recipes (thanks @lursyy).
+- Bound Mealie inventory acquisition to a configurable elapsed budget (120 seconds
+  by default, up to 86400 for large libraries) across pages
+  and sync detail reads; cap request timeouts by the remaining budget and refuse
+  late inventories before remote creates.
+- Refuse duplicate stored/incoming OIDs, including identical duplicates, before
+  ambiguous mutations; preserve main and backup bytes on refusal.
+- Use the established portable repository lock backend and refuse writes on
+  locking failure instead of silently running without ownership.
+- Encode Mealie media URL path components and escape image attributes while
+  retaining instruction markup; omit signed image URLs from conversion logs.
+- Serialize same-user Mealie syncs per canonical target across inventory/create;
+  release ownership on failure and fail closed when locking is unavailable.
+- Reconcile explicit organizer uniqueness conflicts with one read and an
+  unambiguous existing ID, without retrying POSTs or accepting unrelated errors.
+- Require complete validated Mealie recipe inventories before sync writes; reject
+  invalid rows and inconsistent/repeated pagination within finite page/item limits.
+- Close factory-owned clients after failed Mealie authentication and on every
+  sync/favorites-backup exit; retain caller ownership of healthy factory clients.
+- Validate Mealie organizer page shapes and login tokens before consuming replies;
+  preserve existing authorization after malformed login responses.
+- Use consistent dotenv parsing in setup/runtime and quote saved values, updating
+  spaced/export assignments while retaining unrelated comments and keys.
+- Serialize cooperating configuration writers, including scaffolding and symlink
+  targets, so concurrent key updates preserve each other.
+- Bound Paprika, Tandoor, and Mealie image downloads to 10 MiB and a 60-second
+  total deadline; skip failed images while preserving recipe text and cleanup.
+- Recipe OIDs require exactly 24 ASCII hexadecimal characters; pasted OID URLs
+  accept query strings and fragments while preserving short UID precedence.
+
+0.0.37 - 2026-10-29
+===================
+
+### Documentation
+- Add a README disclaimer: the tool is unofficial and not affiliated with
+  KptnCook, uses an undocumented API, and is meant for personal use.
+
+### Developer Experience
+- `uv sync`, `uv run`, and `just check` work again when uv picks Python 3.15.
+  The lock now has `rpds-py` 2026.9.1 (via jupyterlab → jsonschema) and
+  `pydantic` 2.14.1 / `pydantic-core` 2.50.1, which ship 3.15 wheels, so these
+  no longer fall back to source builds that failed. `cffi`, `librt`,
+  `markupsafe`, and `pywinpty` were also updated to releases with 3.15 wheels.
+  Python 3.10 keeps `rpds-py` 0.30.0. Lock-only change: the supported Python
+  range (`>=3.10`) and the package's dependency ranges are unchanged.
+
+0.0.36 - 2026-10-27
+===================
+
+### Breaking changes
+- Remove `kptncook dailies --subscribed`. The client no longer sends
+  `isSubscribed=true`; `KptnCookClient.list_dailies()` and the dailies
+  workflow accept only `is_subscribed=False` or `None` and raise
+  `ValueError` for `True`. `--not-subscribed` (sends `isSubscribed=false`, as
+  the free app does) and the default (parameter omitted) are unchanged.
+  Scripts that pass `--subscribed` now fail with a usage error.
+
+### Security
+- Update the locked certifi CA bundle to 2026.10.19 for the eMudhra/emSign CA compromise
+  ([GHSA-6q48-6c7w-9gw2](https://github.com/certifi/python-certifi/security/advisories/GHSA-6q48-6c7w-9gw2)).
+  Lock-only change; re-sync environments created from the lock.
+
+### Fixes
+- Paprika exports preserve JSON text faithfully and clean up temporary archive
+  files on success and failure, without silently omitting serialization errors.
+- Reject malformed incoming and stored identifiers with bounded repository errors, preserving
+  primary and backup files during refused mutations.
+- Release preparation validates both files before atomic replacement and restores
+  the changelog if updating pyproject fails.
+- Markdown exports preserve existing files and manual notes across invocations,
+  appending the recipe id and then a counter and creating files exclusively.
+- Repository recovery backups are flushed, fsynced and atomically replaced.
+  Backup I/O failures preserve both existing files and report a repository error.
+
+0.0.35 - 2026-10-09
+===================
+
+### Fixes
+- #72 `sync-with-mealie` no longer creates duplicate recipes. Recipes are
+  imported through Mealie's native ZIP endpoint (v1 and v2/v3), avoiding
+  orphaned skeletons and supporting distinct KptnCook recipes with the same
+  title. Preserve Mealie's assigned names and slugs, and leave ambiguous
+  network outcomes for the next identity-based sync to resolve instead of
+  deleting a potentially successful import. A Mealie version that does not
+  report a release number (such as a development build) uses the v2/v3 import
+  route. Reported by @joshinils, fixed by @drachenbach in #90.
+- #90 Keep cover and step images as best-effort follow-ups, patching only step
+  instructions rather than overwriting the imported recipe.
+- #90 Report Mealie sync failures in CLI output and exit with a nonzero status,
+  including name-collision errors previously treated as successful duplicates.
+- The `.env` file is now written atomically and owner-only. `kptncook setup`,
+  `kptncook kptncook-access-token` and the first-run scaffold used to truncate
+  the file and rewrite it in place, then `chmod 0600` it: a crash or full disk
+  in between left `.env` empty or partial (losing the Mealie password and API
+  key stored there), and a newly created file was readable by other users
+  until the `chmod`. The new content now goes to a 0600 temporary file in the
+  same directory, which is fsynced and moved over `.env`, so the old file stays
+  intact if the write fails. A symlinked `.env` keeps its link, and an
+  unreadable `.env` is no longer replaced by one holding a single key.
+- Paprika and Tandoor exports no longer overwrite existing files. Two recipes
+  with the same title used to export to the same file name, so the second
+  silently replaced the first (and any earlier export of that name was lost).
+  The exporters now append the recipe id, then a counter, until the name is
+  free, and report the names actually written.
+
+### Security
+- Refresh vulnerable locked dependencies flagged by `pip-audit`: anyio 4.14.2,
+  bleach 6.4.0, click 8.3.3, idna 3.15, jupyter-server 2.21.0, jupyterlab
+  4.5.11, mistune 3.3.3, nbconvert 7.17.1, pydantic-settings 2.14.2, pygments
+  2.20.0, pytest 9.0.3, python-dotenv 1.2.2, requests 2.33.0, soupsieve 2.9.0,
+  tornado 6.5.9 and urllib3 2.8.0.
+
+0.0.34 - 2026-06-16
+===================
+
+### Fixes
+- #87 Make guided setup reachable from the Docker entrypoint by exposing it as
+  the `kptncook setup` subcommand (the standalone `kptncook-setup` command still
+  works), and update the missing-configuration message to point at it (reported
+  by @SimonBard).
+- #87 Honor `KPTNCOOK_HOME` when locating the `.env` file so the config is read
+  from and written to the same directory as the rest of kptncook's data. In the
+  Docker image (`KPTNCOOK_HOME=/data`) the `.env` now lives in the mounted
+  volume instead of an ephemeral `~/.kptncook/.env`.
+
+0.0.33 - 2026-06-02
+===================
+
+### Features
+- #85 Add a `export-recipes-to-markdown` command that writes one Markdown file
+  per recipe (YAML front matter, ingredients, and instructions) to an
+  `export_md` directory under the kptncook home. Section headings and image alt
+  text are localized via `KPTNCOOK_LANG`, `<timer>` placeholders in steps are
+  resolved to their durations, and the canned "mise en place" prep step is
+  skipped (thanks @lursyy).
+
+### Developer Experience
+- Replace the project-local lines-of-code implementation with a `slopscope`
+  backed `just loc` recipe during the `slopscope` pre-release phase, preserving
+  `cloc` semantics when available while no longer counting the removed local
+  counter implementation itself (51 files and 6867 code lines before migration,
+  50 files and 6437 code lines after migration).
+
+0.0.32 - 2026-04-28
+===================
+
+### Fixes
+- #83 Fix Tandoor exports to use Tandoor's working/waiting time fields and
+  keyword object payloads, and skip unnamed step ingredients that Tandoor
+  rejects (thanks @brindor).
+
+0.0.31 - 2026-04-26
+===================
+
+### Documentation
+- Add a maintenance disclosure explaining that the repository is maintained
+  primarily through coding-agent workflows under maintainer review.
+- Document installing git hooks with `prek` and add a `just update-hooks`
+  helper for refreshing hook revisions.
+
+### Developer Experience
+- Replace the `pre-commit` development dependency with `prek`, keeping the
+  existing `.pre-commit-config.yaml` hook configuration and refreshing hook
+  revisions, including the resulting hook-driven cleanup.
+
+### Fixes
+- #82 Treat missing or empty KptnCook `authorComment` fields as optional so
+  older stored recipes are no longer skipped during sync and export workflows
+  (thanks @TheZargs).
+
 0.0.30 - 2026-04-06
 ===================
 

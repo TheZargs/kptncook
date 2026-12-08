@@ -1,3 +1,7 @@
+import json
+from datetime import date
+from unittest.mock import Mock
+
 import pytest
 import httpx
 from pydantic_core import Url
@@ -46,6 +50,24 @@ def test_resolve_recipe_summaries_uses_bounded_timeout(monkeypatch):
     assert seen["timeout"] == RECIPE_RESOLUTION_TIMEOUT
 
 
+def test_resolve_recipe_summaries_uses_one_date_for_the_batch(monkeypatch):
+    before_midnight = date(2026, 1, 1)
+    after_midnight = date(2026, 1, 2)
+    clock = Mock()
+    clock.today.side_effect = [before_midnight, after_midnight]
+    monkeypatch.setattr("kptncook.api.date", clock)
+    ids = ["0" * 24, "1" * 24]
+    payload = [{"_id": {"$oid": oid}} for oid in ids]
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    ) as http:
+        client = KptnCookClient("https://api.example", api_key="synthetic", client=http)
+        entries = client.resolve_recipe_summaries([("oid", oid) for oid in ids])
+
+    assert [entry.date for entry in entries] == [before_midnight, before_midnight]
+    clock.today.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     "uid, expected_valid",
     [
@@ -58,3 +80,40 @@ def test_resolve_recipe_summaries_uses_bounded_timeout(monkeypatch):
 )
 def test_looks_like_uid(uid, expected_valid):
     assert looks_like_uid(uid) == expected_valid
+
+
+@pytest.mark.parametrize("malformed", [[], ["Token123"], True, 123, 1.25, "", "  "])
+def test_summary_search_skips_malformed_id_values_and_tries_aliases(malformed):
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/recipes/search"
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        client = KptnCookClient("https://api.example", api_key="synthetic", client=http)
+        client.resolve_recipe_summaries(
+            [
+                {"identifier": malformed, "uid": "Valid123"},
+                {"uid": malformed, "recipe": {"_id": {"$oid": "a" * 24}}},
+                {"identifier": "opaque-id"},
+            ]
+        )
+
+        assert payloads == [
+            [{"uid": "Valid123"}, {"identifier": "a" * 24}, {"identifier": "opaque-id"}]
+        ]
+
+        payloads.clear()
+        assert (
+            client.resolve_recipe_summaries(
+                [
+                    {"uid": malformed},
+                    {"identifier": {"unknown": "Valid123"}},
+                    ("oid", malformed),
+                ]
+            )
+            == []
+        )
+        assert payloads == []

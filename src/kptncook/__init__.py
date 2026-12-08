@@ -7,6 +7,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 import httpx
 
+from . import log_redaction
 from .api import KptnCookClient, _collect_recipe_identifiers, parse_id
 from .cli import (
     OptionalId,
@@ -33,6 +34,7 @@ from .cli import (
 )
 from .http_errors import extract_mealie_detail_message as _extract_mealie_detail_message
 from .mealie import MealieApiClient
+from .markdown_exporter import MarkdownExporter
 from .services.discovery import (
     _extract_ingredient_name,
     _extract_quick_search_entries,
@@ -44,6 +46,10 @@ from .services.workflows import (
     get_recipe_by_id,
     get_recipe_from_repository_by_oid,
 )
+
+# httpx's request log lines carry the kptnkey; every module that sends requests
+# is under this package, so installing here covers them all.
+log_redaction.install()
 
 try:
     __version__ = version("kptncook")
@@ -81,6 +87,7 @@ __all__ = [
     "list_recipes",
     "list_recipes_alias",
     "list_recipes_with_ingredients",
+    "MarkdownExporter",
     "parse_id",
     "save_todays_recipes",
     "search_kptncook_recipe_by_id",

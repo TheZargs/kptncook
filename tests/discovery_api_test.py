@@ -1,12 +1,15 @@
 import json
 from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 import typer
+from typer.testing import CliRunner
 
 import kptncook as cli_mod
-from kptncook.api import KptnCookClient, _collect_recipe_identifiers
+from kptncook.api import KptnCookClient, ResponseShapeError, _collect_recipe_identifiers
 from kptncook.services.discovery import normalize_discovery_list_type
 
 
@@ -67,7 +70,7 @@ def test_list_dailies_includes_filters(monkeypatch):
     client.list_dailies(
         recipe_filter="veggie",
         zone="+02:00",
-        is_subscribed=True,
+        is_subscribed=False,
         lang="fr",
         store="ch",
         preferences="rt:diet_vegetarian,",
@@ -81,7 +84,146 @@ def test_list_dailies_includes_filters(monkeypatch):
     assert params["preferences"] == "rt:diet_vegetarian,"
     assert params["recipeFilter"] == "veggie"
     assert params["zone"] == "+02:00"
-    assert params["isSubscribed"] == "true"
+    assert params["isSubscribed"] == "false"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"unexpected": []},
+        {"recipes": None},
+        [{"title": "Synthetic recipe"}, None],
+        {"dailies": [{"title": "Synthetic recipe"}, "unexpected"]},
+    ],
+)
+def test_list_dailies_refuses_malformed_payload_before_adapting(monkeypatch, payload):
+    adapt = Mock(side_effect=AssertionError("adapted malformed batch"))
+    monkeypatch.setattr("kptncook.api.RecipeInDb", adapt)
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    ) as http:
+        client = KptnCookClient("https://example.com", "synthetic-key", client=http)
+        with pytest.raises(ResponseShapeError):
+            client.list_dailies()
+
+    adapt.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload", [[], {"recipes": []}, {"dailies": []}, {"items": []}]
+)
+def test_list_dailies_accepts_recognized_empty_payload(payload):
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    ) as http:
+        client = KptnCookClient("https://example.com", "synthetic-key", client=http)
+        assert client.list_dailies() == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "settings_reads"),
+    [
+        ({}, 1),
+        ({"preferences": ""}, 1),
+        ({"lang": "fr", "store": "ch", "preferences": ""}, 0),
+    ],
+)
+def test_recipe_query_defaults_use_one_snapshot(monkeypatch, overrides, settings_reads):
+    get_settings = Mock(
+        side_effect=[
+            SimpleNamespace(
+                kptncook_lang=f"lang-{generation}",
+                kptncook_store=f"store-{generation}",
+                kptncook_preferences=f"preferences-{generation}",
+            )
+            for generation in range(1, 4)
+        ]
+    )
+    monkeypatch.setattr("kptncook.api.get_settings", get_settings)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        client = KptnCookClient("https://example.com", "synthetic-key", client=http)
+        client.list_dailies(**overrides)
+
+    assert len(requests) == 1
+    assert (
+        dict(requests[0].url.params)
+        == {
+            "kptnkey": "synthetic-key",
+            "lang": "lang-1",
+            "store": "store-1",
+            "preferences": "preferences-1",
+        }
+        | overrides
+    )
+    assert get_settings.call_count == settings_reads
+
+
+def test_list_dailies_omits_is_subscribed_by_default(monkeypatch):
+    captured = {}
+    client = KptnCookClient(base_url="https://example.com", api_key="test-key")
+
+    def fake_get(path, **kwargs):
+        captured["params"] = kwargs.get("params", {})
+        return _json_response(client.to_url(path), [])
+
+    monkeypatch.setattr(client, "get", fake_get)
+    client.list_dailies(lang="de", store="de", preferences="")
+
+    assert "isSubscribed" not in captured["params"]
+
+
+def test_list_dailies_rejects_subscription_claim(monkeypatch):
+    client = KptnCookClient(base_url="https://example.com", api_key="test-key")
+
+    def fake_get(*_args, **_kwargs):
+        raise AssertionError("no request may be sent")
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    with pytest.raises(ValueError, match="not supported"):
+        client.list_dailies(is_subscribed=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["dailies"], None),
+        (["dailies", "--not-subscribed"], False),
+    ],
+)
+def test_dailies_cli_subscription_option(monkeypatch, args, expected):
+    cli_module = import_module("kptncook.cli")
+    captured = {}
+
+    def fake_workflow(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(cli_module, "list_dailies_workflow", fake_workflow)
+
+    result = CliRunner().invoke(cli_module.app, args)
+
+    assert result.exit_code == 0, result.output
+    assert captured["is_subscribed"] is expected
+
+
+def test_dailies_cli_has_no_subscribed_option(monkeypatch):
+    cli_module = import_module("kptncook.cli")
+
+    def fake_workflow(**_kwargs):
+        raise AssertionError("workflow must not run")
+
+    monkeypatch.setattr(cli_module, "list_dailies_workflow", fake_workflow)
+
+    result = CliRunner().invoke(cli_module.app, ["dailies", "--subscribed"])
+
+    assert result.exit_code == 2
 
 
 def test_collect_recipe_identifiers_from_summaries():

@@ -1,6 +1,8 @@
 from collections.abc import Iterable
 
-from kptncook.config import get_settings
+from pydantic_core import PydanticCustomError
+
+from kptncook.config import Settings, get_settings
 from kptncook.models import Ingredient
 
 DEFAULT_INGREDIENT_GROUP_LABELS = {
@@ -10,10 +12,8 @@ DEFAULT_INGREDIENT_GROUP_LABELS = {
 
 
 def parse_ingredient_group_labels(raw: str | None) -> dict[str, str]:
-    labels = dict(DEFAULT_INGREDIENT_GROUP_LABELS)
-    if not raw:
-        return labels
-    for entry in raw.split(","):
+    configured: dict[str, str] = {}
+    for entry in (raw or "").split(","):
         entry = entry.strip()
         if not entry or ":" not in entry:
             continue
@@ -22,8 +22,13 @@ def parse_ingredient_group_labels(raw: str | None) -> dict[str, str]:
         value = value.strip()
         if not key or not value:
             continue
-        labels[key] = value
-    return labels
+        if key in configured and configured[key] != value:
+            raise PydanticCustomError(
+                "ingredient_group_label_conflict",
+                "Conflicting labels for the same ingredient group",
+            )
+        configured[key] = value
+    return DEFAULT_INGREDIENT_GROUP_LABELS | configured
 
 
 def _ingredient_group_key(ingredient: Ingredient) -> str:
@@ -42,9 +47,12 @@ def _format_group_label(key: str, label_map: dict[str, str]) -> str:
 
 def iter_ingredient_groups(
     ingredients: Iterable[Ingredient],
+    *,
+    settings: Settings | None = None,
 ) -> list[tuple[str | None, list[Ingredient]]]:
     items = list(ingredients)
-    settings = get_settings()
+    if settings is None:
+        settings = get_settings()
     if not settings.kptncook_group_ingredients_by_typ:
         return [(None, items)]
     label_map = parse_ingredient_group_labels(settings.kptncook_ingredient_group_labels)
@@ -57,7 +65,9 @@ def iter_ingredient_groups(
             seen_order.append(key)
         groups[key].append(ingredient)
     ordered_keys = [key for key in label_map if key in groups]
+    ordered_key_set = set(ordered_keys)
     for key in seen_order:
-        if key not in ordered_keys:
+        if key not in ordered_key_set:
             ordered_keys.append(key)
+            ordered_key_set.add(key)
     return [(_format_group_label(key, label_map), groups[key]) for key in ordered_keys]

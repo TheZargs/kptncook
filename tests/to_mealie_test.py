@@ -1,6 +1,126 @@
-from kptncook.config import settings
-from kptncook.mealie import kptncook_to_mealie
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import pytest
+
+from kptncook.config import get_settings, settings
+from kptncook.mealie import kptncook_to_mealie, kptncook_to_mealie_steps
 from kptncook.models import Recipe
+
+
+@pytest.mark.parametrize("api_key", [None, "override-key"])
+def test_conversion_uses_one_settings_snapshot(minimal, monkeypatch, api_key):
+    initial = get_settings().model_copy(
+        update={
+            "kptncook_lang": "en",
+            "kptncook_api_key": "snapshot-key",
+            "kptncook_group_ingredients_by_typ": True,
+            "kptncook_image_hosts": "example.test",
+        }
+    )
+    replacement = initial.model_copy(
+        update={
+            "kptncook_lang": "de",
+            "kptncook_api_key": "replacement-key",
+            "kptncook_group_ingredients_by_typ": False,
+            "kptncook_image_hosts": None,
+        }
+    )
+    lookups = []
+
+    def changing_settings():
+        snapshot = replacement if lookups else initial
+        lookups.append(snapshot)
+        return snapshot
+
+    for module in ("config", "mealie", "ingredient_groups"):
+        monkeypatch.setattr(f"kptncook.{module}.get_settings", changing_settings)
+
+    image_url = "https://example.test/recipe.jpg"
+    recipe = Recipe.model_validate(
+        {
+            **minimal,
+            "localizedTitle": {"de": "Suppe", "en": "Soup"},
+            "authorComment": {"de": "Geschmack", "en": "Season to taste"},
+            "ingredients": [
+                {
+                    "quantity": 1.0,
+                    "ingredient": {
+                        "typ": "regular",
+                        "localizedTitle": translations,
+                        "numberTitle": translations,
+                        "category": "spices",
+                    },
+                }
+                for translations in ({"de": "Salz", "en": "Salt"}, {"de": "Pfeffer"})
+            ],
+            "steps": [
+                {
+                    **minimal["steps"][0],
+                    "title": {"de": "Rühren", "en": "Stir"},
+                    "image": {**minimal["steps"][0]["image"], "url": image_url},
+                }
+            ],
+            "imageList": [{**minimal["imageList"][0], "url": image_url}],
+        }
+    )
+
+    converted = kptncook_to_mealie(recipe, api_key=api_key)
+
+    assert converted.name == "Soup"
+    assert converted.notes[0].text == "Season to taste"
+    assert [ingredient.food.name for ingredient in converted.recipe_ingredient] == [
+        "Salt",
+        "Pfeffer",
+    ]
+    assert converted.recipe_ingredient[0].title == "You need"
+    assert converted.recipe_instructions[0].text == "Stir"
+    for url in (converted.image_url, converted.recipe_instructions[0].image.url):
+        assert parse_qs(urlsplit(url).query)["kptnkey"] == [api_key or "snapshot-key"]
+    assert lookups == [initial]
+
+
+def test_step_reference_expansion_visits_each_source_mapping_once(minimal):
+    visits = 0
+
+    class CountedReferences(list):
+        def __iter__(self):
+            nonlocal visits
+            for reference in super().__iter__():
+                visits += 1
+                yield reference
+
+    references = [uuid4() for _ in range(128)]
+    mapping = {
+        "first": CountedReferences(references),
+        "second": CountedReferences([references[-1], uuid4()]),
+    }
+    recipe = Recipe.model_validate(
+        {
+            **minimal,
+            "steps": [
+                {
+                    **minimal["steps"][0],
+                    "ingredients": [
+                        {"ingredientId": "second"},
+                        *[{"ingredientId": "first"}] * 5000,
+                        {"ingredient": {"_id": {"$oid": "second"}}},
+                        {"ingredientId": "missing"},
+                        {},
+                    ],
+                }
+            ],
+        }
+    )
+
+    steps = kptncook_to_mealie_steps(recipe.steps, "test-key", mapping)
+
+    assert visits <= 130
+    assert [ref.referenceId for ref in steps[0].ingredientReferences] == [
+        mapping["second"][0],
+        mapping["second"][1],
+        *references[:-1],
+    ]
 
 
 def test_parse_full_recipe(full_recipe):
@@ -34,6 +154,27 @@ def test_mealie_export_includes_active_tags(full_recipe):
 
     tag_names = [tag.name for tag in mealie_recipe.tags or []]
     assert tag_names == ["kptncook", "quick", "dinner"]
+
+
+def test_mealie_export_includes_author_note_with_author_comment(minimal):
+    kc_recipe = Recipe.model_validate(minimal)
+
+    mealie_recipe = kptncook_to_mealie(kc_recipe)
+
+    assert mealie_recipe.notes is not None
+    assert len(mealie_recipe.notes) == 1
+    assert mealie_recipe.notes[0].title == "author comment"
+    assert mealie_recipe.notes[0].text == "Dies ist ein Kommentar"
+
+
+def test_mealie_export_omits_author_note_without_author_comment(minimal):
+    recipe_data = {**minimal}
+    recipe_data.pop("authorComment")
+    kc_recipe = Recipe.model_validate(recipe_data)
+
+    mealie_recipe = kptncook_to_mealie(kc_recipe)
+
+    assert mealie_recipe.notes == []
 
 
 def test_mealie_export_includes_step_ingredient_references(full_recipe):

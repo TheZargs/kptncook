@@ -1,18 +1,32 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import date
 from time import time
 from typing import Any, Literal
+from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .auth import InvalidTokenError, validate_token
 from .config import get_settings
-from .http_client import BaseHttpClient, DEFAULT_REQUEST_TIMEOUT
+from .control_json import _unique_object
+from .http_client import BaseHttpClient
 from .repositories import RecipeInDb
+from .recipe_admission import admit_recipes, RecipeAdmissionError
+from .services.discovery import (
+    normalize_discovery_list_id,
+    normalize_discovery_list_type,
+)
 
 RECIPE_RESOLUTION_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
-RecipeIdentifier = tuple[Literal["oid", "uid"], str]
+RecipeIdentifierKind = Literal["oid", "uid"]
+RecipeIdentifier = tuple[RecipeIdentifierKind, str]
+MAX_IDENTIFIER_WRAPPER_DEPTH = 16
+
+
+class RecipeIdentifierError(ValueError):
+    """An identifier wrapper exceeded the supported structural limits."""
 
 
 def ids_to_payload(ids: list[RecipeIdentifier]) -> list[dict]:
@@ -29,49 +43,59 @@ def ids_to_payload(ids: list[RecipeIdentifier]) -> list[dict]:
     return payload
 
 
-def _coerce_recipe_identifier(value: object) -> RecipeIdentifier | None:
+def _coerce_recipe_identifier(
+    value: object, *, _depth: int = 0, _ancestors: frozenset[int] = frozenset()
+) -> RecipeIdentifier | None:
     if isinstance(value, tuple) and len(value) == 2:
         id_type, id_value = value
-        if id_type in ("oid", "uid") and id_value is not None:
-            return id_type, str(id_value)
+        if id_type in ("oid", "uid") and isinstance(id_value, str) and id_value.strip():
+            return id_type, id_value
     if isinstance(value, dict):
-        identifier = value.get("identifier")
-        if identifier is not None:
-            nested = _coerce_recipe_identifier(identifier)
-            if nested is not None:
-                return nested if nested[0] == "oid" else ("oid", nested[1])
-            if not isinstance(identifier, dict):
-                return "oid", str(identifier)
-        uid = value.get("uid")
-        if uid is not None:
-            nested = _coerce_recipe_identifier(uid)
-            if nested is not None:
-                return nested if nested[0] == "uid" else ("uid", nested[1])
-            if not isinstance(uid, dict):
-                return "uid", str(uid)
+        if _depth >= MAX_IDENTIFIER_WRAPPER_DEPTH or id(value) in _ancestors:
+            raise RecipeIdentifierError(
+                "Recipe identifier wrapper is cyclic or exceeds 16 levels"
+            )
+        ancestors = _ancestors | {id(value)}
+
+        def nested_identifier(child: object) -> RecipeIdentifier | None:
+            return _coerce_recipe_identifier(
+                child, _depth=_depth + 1, _ancestors=ancestors
+            )
+
+        explicit_aliases: tuple[tuple[str, RecipeIdentifierKind], ...] = (
+            ("identifier", "oid"),
+            ("uid", "uid"),
+        )
+        for field, kind in explicit_aliases:
+            explicit = value.get(field)
+            if isinstance(explicit, str):
+                try:
+                    parsed = parse_id(explicit, strict_share=True)
+                except MalformedRecipeShareError:
+                    continue
+                if explicit.strip():
+                    return kind, parsed[1] if parsed is not None else explicit
+            else:
+                nested = nested_identifier(explicit)
+                if nested is not None:
+                    return kind, nested[1]
         for key in ("_id", "id", "recipeId", "recipe_id"):
             if key in value:
-                nested = _coerce_recipe_identifier(value.get(key))
+                nested = nested_identifier(value.get(key))
                 if nested is not None:
                     return nested
         for key in ("$oid", "oid"):
             if key in value:
-                nested = _coerce_recipe_identifier(value.get(key))
+                nested = nested_identifier(value.get(key))
                 if nested is not None:
                     return nested if nested[0] == "oid" else ("oid", nested[1])
         for key in ("recipe", "recipeSummary", "recipe_summary", "summary"):
             if key in value:
-                nested = _coerce_recipe_identifier(value.get(key))
+                nested = nested_identifier(value.get(key))
                 if nested is not None:
                     return nested
     if isinstance(value, str):
-        parsed = parse_id(value)
-        if parsed is not None:
-            return parsed
-        if looks_like_uid(value):
-            return "uid", value
-        if looks_like_oid(value):
-            return "oid", value
+        return parse_id(value)
     return None
 
 
@@ -87,58 +111,134 @@ def _collect_recipe_identifiers(items: Sequence[object]) -> list[RecipeIdentifie
     return identifiers
 
 
-def _extract_dailies_payload(payload: object) -> list[dict[str, Any]]:
+def _extract_dailies_payload(payload: object) -> list[Any]:
     if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
+        return payload
     if isinstance(payload, dict):
         for key in ("recipes", "dailies", "items"):
             value = payload.get(key)
             if isinstance(value, list):
-                return [item for item in value if isinstance(item, dict)]
-    return []
+                return value
+    raise ResponseShapeError("Dailies response missing recipe list.")
+
+
+UNREADABLE_RESPONSE_MESSAGE = "KptnCook returned an unreadable response."
+
+
+class ResponseShapeError(ValueError):
+    """An API response was refused with a fixed, value-free message."""
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError("Nonfinite JSON constant")
+
+
+def _decode_source_json(response: httpx.Response) -> Any:
+    try:
+        return response.json(
+            object_pairs_hook=_unique_object, parse_constant=_reject_constant
+        )
+    except (ValueError, RecursionError):
+        raise ResponseShapeError(UNREADABLE_RESPONSE_MESSAGE) from None
+
+
+def _admit_recipe_results(payload: Any) -> list[Any]:
+    if not isinstance(payload, list):
+        raise ResponseShapeError("Invalid recipe response list")
+    try:
+        admit_recipes(payload)
+    except RecipeAdmissionError as exc:
+        raise ResponseShapeError(str(exc)) from None
+    return payload
+
+
+MAX_RESPONSE_WRAPPER_DEPTH = 16
+MAX_RESPONSE_WRAPPER_WORK = 4096
+_FAVORITES_KEYS = ("favorites", "items", "recipes", "data", "results")
+_DISCOVERY_KEYS = ("recipes", "items", "list", "data")
+
+
+def _extract_wrapper_payload(
+    payload: object, *, favorites: bool
+) -> tuple[list[object], bool, bool]:
+    """Depth-first envelope search with incremental iterators and a shared budget.
+
+    Each frame carries its active ancestors, so shared acyclic dictionaries are
+    allowed. A favorites key whose nested dictionary has no list is invalid;
+    discovery skips empty nested lists when checking aliases, then searches the
+    dictionaries under the remaining aliases and can continue with sibling
+    wrappers.
+    Lists of recipe records are leaves, not additional envelope work.
+    """
+    keys = _FAVORITES_KEYS if favorites else _DISCOVERY_KEYS
+    # Iterator, depth, active ancestors, invalid if exhausted, allow a list leaf.
+    stack: list[tuple[Iterator[object], int, frozenset[int], bool, bool]] = [
+        (iter((payload,)), 0, frozenset(), False, True)
+    ]
+    work = 0
+
+    def charge() -> None:
+        nonlocal work
+        work += 1
+        if work > MAX_RESPONSE_WRAPPER_WORK:
+            raise ResponseShapeError("Recipe response wrapper exceeds the work limit")
+
+    while stack:
+        children, depth, ancestors, invalid_on_empty, allow_list = stack[-1]
+        try:
+            node = next(children)
+        except StopIteration:
+            stack.pop()
+            if invalid_on_empty:
+                return [], True, True
+            continue
+        charge()
+        if isinstance(node, list):
+            if allow_list and (favorites or node or depth == 0):
+                return node, True, False
+            continue
+        if not isinstance(node, dict):
+            continue
+        if depth >= MAX_RESPONSE_WRAPPER_DEPTH or id(node) in ancestors:
+            raise ResponseShapeError(
+                "Recipe response wrapper is cyclic or exceeds 16 levels"
+            )
+        active = ancestors | {id(node)}
+        handled = False
+        alias_wrappers: list[object] = []
+        for key in keys:
+            charge()
+            if key not in node:
+                continue
+            value = node[key]
+            if isinstance(value, list):
+                if favorites or value or depth == 0:
+                    return value, True, False
+                handled = True
+                continue
+            if favorites:
+                if not isinstance(value, dict):
+                    return [], True, True
+                stack.append((iter((value,)), depth + 1, active, True, True))
+                handled = True
+                break
+            if isinstance(value, dict):
+                alias_wrappers.append(value)
+        if not handled:
+            stack.append((iter(node.values()), depth + 1, active, False, False))
+        elif not favorites and alias_wrappers:
+            # An empty nested alias list still lets later dictionary aliases
+            # supply recipes; other non-alias values stay unsearched.
+            stack.append((iter(alias_wrappers), depth + 1, active, False, False))
+    return [], False, False
 
 
 def _extract_discovery_list_payload(payload: object) -> list[object]:
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("recipes", "items", "list", "data"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return value
-        for value in payload.values():
-            if isinstance(value, dict):
-                nested = _extract_discovery_list_payload(value)
-                if nested:
-                    return nested
-    return []
+    return _extract_wrapper_payload(payload, favorites=False)[0]
 
 
-_FAVORITES_KEYS = ("favorites", "items", "recipes", "data", "results")
-
-
-def _extract_favorites_payload(
-    payload: object,
-) -> tuple[list[object], bool, bool]:
-    if isinstance(payload, list):
-        return payload, True, False
-    if isinstance(payload, dict):
-        for key in _FAVORITES_KEYS:
-            if key in payload:
-                value = payload.get(key)
-                if isinstance(value, list):
-                    return value, True, False
-                if isinstance(value, dict):
-                    nested, found, invalid = _extract_favorites_payload(value)
-                    if found:
-                        return nested, True, invalid
-                return [], True, True
-        for value in payload.values():
-            if isinstance(value, dict):
-                nested, found, invalid = _extract_favorites_payload(value)
-                if found:
-                    return nested, True, invalid
-    return [], False, False
+def _extract_favorites_payload(payload: object) -> tuple[list[object], bool, bool]:
+    return _extract_wrapper_payload(payload, favorites=True)
 
 
 class KptnCookClient(BaseHttpClient):
@@ -172,13 +272,8 @@ class KptnCookClient(BaseHttpClient):
             "hasIngredients": "yes",
         }
         if access_token is not None:
-            headers["Token"] = access_token
-        super().__init__(
-            str(base_url),
-            headers=headers,
-            timeout=DEFAULT_REQUEST_TIMEOUT,
-            client=client,
-        )
+            headers["Token"] = validate_token(access_token)
+        super().__init__(str(base_url), headers=headers, client=client)
         self.api_key = api_key
 
     @property
@@ -192,15 +287,14 @@ class KptnCookClient(BaseHttpClient):
         store: str | None = None,
         preferences: str | None = None,
     ) -> dict[str, str]:
-        if lang is None:
+        if lang is None or store is None or preferences is None:
             current_settings = get_settings()
-            lang = current_settings.kptncook_lang
-        if store is None:
-            current_settings = get_settings()
-            store = current_settings.kptncook_store
-        if preferences is None:
-            current_settings = get_settings()
-            preferences = current_settings.kptncook_preferences
+            if lang is None:
+                lang = current_settings.kptncook_lang
+            if store is None:
+                store = current_settings.kptncook_store
+            if preferences is None:
+                preferences = current_settings.kptncook_preferences
         params = {"kptnkey": str(self.api_key)}
         if lang is not None:
             params["lang"] = str(lang)
@@ -219,7 +313,7 @@ class KptnCookClient(BaseHttpClient):
         response.raise_for_status()
         recipes = []
         today = date.today()
-        for data in response.json():
+        for data in _admit_recipe_results(_decode_source_json(response)):
             recipes.append(RecipeInDb(date=today, data=data))
         return recipes
 
@@ -228,14 +322,23 @@ class KptnCookClient(BaseHttpClient):
         *,
         recipe_filter: str | None = None,
         zone: str | None = None,
-        is_subscribed: bool | None = None,
+        is_subscribed: Literal[False] | None = None,
         lang: str | None = None,
         store: str | None = None,
         preferences: str | None = None,
     ) -> list[RecipeInDb]:
         """
         Get daily recipes from kptncook api.
+
+        ``is_subscribed=False`` sends ``isSubscribed=false``, as the free app
+        does. ``None`` omits the parameter. Claiming a subscription
+        (``True``) is not supported.
         """
+        if is_subscribed is not None and is_subscribed is not False:
+            raise ValueError(
+                "is_subscribed only accepts False or None; "
+                "claiming a subscription is not supported"
+            )
         params = self._standard_query_params(
             lang=lang, store=store, preferences=preferences
         )
@@ -243,11 +346,14 @@ class KptnCookClient(BaseHttpClient):
             params["recipeFilter"] = recipe_filter
         if zone is not None:
             params["zone"] = zone
-        if is_subscribed is not None:
-            params["isSubscribed"] = "true" if is_subscribed else "false"
+        if is_subscribed is False:
+            params["isSubscribed"] = "false"
         response = self.get("/dailies", params=params)
         response.raise_for_status()
-        payload = _extract_dailies_payload(response.json())
+        payload = _extract_dailies_payload(_decode_source_json(response))
+        _admit_recipe_results(payload)
+        if any(not isinstance(item, dict) for item in payload):
+            raise ResponseShapeError("Dailies response contains a non-object recipe.")
         today = date.today()
         return [RecipeInDb(date=today, data=data) for data in payload]
 
@@ -263,8 +369,13 @@ class KptnCookClient(BaseHttpClient):
             headers=headers,
         )
         response.raise_for_status()
-        token_data = response.json()
-        return token_data["accessToken"]
+        try:
+            token_data = _decode_source_json(response)
+            return validate_token(
+                token_data.get("accessToken") if isinstance(token_data, dict) else None
+            )
+        except ValueError:
+            raise InvalidTokenError("Invalid authentication response") from None
 
     def list_favorites(self) -> list[object]:
         """
@@ -273,21 +384,12 @@ class KptnCookClient(BaseHttpClient):
         params = self._standard_query_params()
         response = self.get("/accounts/me/favorites", params=params)
         response.raise_for_status()
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ValueError("Favorites response was not valid JSON") from exc
+        payload = _decode_source_json(response)
         favorites, found, invalid = _extract_favorites_payload(payload)
         if found and not invalid:
             return favorites
         if invalid:
             raise ValueError("Favorites response did not contain a list of favorites.")
-        if isinstance(payload, dict):
-            available_keys = ", ".join(sorted(payload.keys()))
-            raise ValueError(
-                "Favorites response missing favorites list. "
-                f"Response keys: {available_keys}"
-            )
         raise ValueError("Favorites response missing favorites list.")
 
     def get_by_ids(self, ids: list[RecipeIdentifier]) -> list[RecipeInDb]:
@@ -314,10 +416,12 @@ class KptnCookClient(BaseHttpClient):
             timeout=RECIPE_RESOLUTION_TIMEOUT,
         )
         response.raise_for_status()
-        results = response.json()
+        results = _decode_source_json(response)
         if results is None:
             results = []
-        return [RecipeInDb(date=date.today(), data=data) for data in results]
+        results = _admit_recipe_results(results)
+        today = date.today()
+        return [RecipeInDb(date=today, data=data) for data in results]
 
     def get_discovery_screen(
         self,
@@ -336,7 +440,7 @@ class KptnCookClient(BaseHttpClient):
         params["v"] = str(version)
         response = self.get("discovery/screen", params=params)
         response.raise_for_status()
-        return response.json()
+        return _decode_source_json(response)
 
     def get_discovery_list(
         self,
@@ -350,20 +454,20 @@ class KptnCookClient(BaseHttpClient):
         """
         Get discovery list summary entries from kptncook api.
         """
+        list_type = normalize_discovery_list_type(list_type)
+        list_id = normalize_discovery_list_id(list_id)
         params = self._standard_query_params(
             lang=lang, store=store, preferences=preferences
         )
         if list_type in ("latest", "recommended"):
             path = f"discovery/list/{list_type}"
-        elif list_type in ("curated", "automated"):
+        else:
             if list_id is None:
                 raise ValueError("list_id is required for curated or automated lists")
-            path = f"discovery/list/{list_type}/{list_id}"
-        else:
-            path = f"discovery/list/{list_type}"
+            path = f"discovery/list/{list_type}/{quote(list_id, safe='')}"
         response = self.get(path, params=params)
         response.raise_for_status()
-        return _extract_discovery_list_payload(response.json())
+        return _extract_discovery_list_payload(_decode_source_json(response))
 
     def get_onboarding_recipes(
         self,
@@ -387,7 +491,7 @@ class KptnCookClient(BaseHttpClient):
             json={"tags": tags},
         )
         response.raise_for_status()
-        return _extract_discovery_list_payload(response.json())
+        return _extract_discovery_list_payload(_decode_source_json(response))
 
     def list_popular_ingredients(
         self,
@@ -403,15 +507,18 @@ class KptnCookClient(BaseHttpClient):
         params = self._standard_query_params(lang=lang, store=store)
         response = self.get("ingredients/popular", params=params)
         response.raise_for_status()
-        payload = response.json()
-        if isinstance(payload, list):
-            return [item for item in payload if isinstance(item, dict)]
+        payload = _decode_source_json(response)
         if isinstance(payload, dict):
             for key in ("ingredients", "items", "data"):
                 value = payload.get(key)
                 if isinstance(value, list):
-                    return [item for item in value if isinstance(item, dict)]
-        return []
+                    payload = value
+                    break
+        if not isinstance(payload, list) or any(
+            not isinstance(item, dict) for item in payload
+        ):
+            raise ResponseShapeError(UNREADABLE_RESPONSE_MESSAGE)
+        return payload
 
     def get_recipes_with_ingredients(
         self,
@@ -435,7 +542,7 @@ class KptnCookClient(BaseHttpClient):
             json={"ingredientIds": ingredient_ids},
         )
         response.raise_for_status()
-        return _extract_discovery_list_payload(response.json())
+        return _extract_discovery_list_payload(_decode_source_json(response))
 
 
 def looks_like_uid(token: str) -> bool:
@@ -445,22 +552,49 @@ def looks_like_uid(token: str) -> bool:
 
 
 def looks_like_oid(token: str) -> bool:
-    correct_len = len(token) == 24
-    is_hex = token.isalnum()
-    return correct_len and is_hex
+    return re.fullmatch(r"[0-9a-fA-F]{24}", token) is not None
 
 
-def parse_id(text: str) -> tuple[Literal["oid", "uid"], str] | None:
-    """
-    Parse recipe id (uid or uid) from url/text.
-    """
+_RECIPE_SHARE_PATHS = {
+    "mobile.kptncook.com": re.compile(r"/(?:recipe/pinterest/(?:[^/]+/)?)?([^/]+)/?"),
+    "share.kptncook.com": re.compile(r"/(?:[^/]+/)?([^/]+)/?"),
+}
+
+
+class MalformedRecipeShareError(ValueError):
+    """A recognized share route has an invalid recipe identifier."""
+
+
+def _recipe_share_leaf(text: str) -> str | None:
     try:
-        uid = next(part for part in re.split(r"/|\?", text) if looks_like_uid(part))
+        url = urlsplit(text)
+    except ValueError:
+        return None
+    route = _RECIPE_SHARE_PATHS.get(url.hostname or "")
+    if url.scheme not in ("http", "https") or route is None:
+        return None
+    match = route.fullmatch(url.path)
+    return match[1] if match is not None else None
+
+
+def parse_id(text: str, *, strict_share: bool = False) -> RecipeIdentifier | None:
+    """Parse a recipe ID, optionally raising on malformed known share routes."""
+    leaf = _recipe_share_leaf(text)
+    if leaf is not None:
+        if looks_like_uid(leaf):
+            return "uid", leaf
+        if looks_like_oid(leaf):
+            return "oid", leaf
+        if strict_share:
+            raise MalformedRecipeShareError("Malformed recipe share URL.")
+        return None
+    try:
+        uid = next(part for part in re.split(r"[/?#]", text) if looks_like_uid(part))
         return "uid", uid
     except StopIteration:
         pass
     try:
-        oid = next(part for part in re.split(r" |,|/", text) if looks_like_oid(part))
+        oid = next(part for part in re.split(r"[\s,/?#]", text) if looks_like_oid(part))
         return "oid", oid
     except StopIteration:
         pass

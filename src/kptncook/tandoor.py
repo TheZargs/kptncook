@@ -7,6 +7,7 @@ Tandoor expects a zip archive with a recipe.json file and an optional image.jpg.
 import json
 import logging
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +15,20 @@ import httpx
 
 from kptncook.config import get_settings
 from kptncook.exporter_utils import (
+    BatchExportError,
+    ExportBudget,
     asciify_string,
+    bounded_export_filename,
     get_cover,
+    ingredient_name,
     get_step_text,
-    move_to_target_dir,
+    move_to_free_target,
     write_zip,
+    validate_export_id,
+    validate_export_batch_size,
     ZipContent,
 )
+from kptncook.image_download import download_image
 from kptncook.ingredient_groups import iter_ingredient_groups
 from kptncook.models import (
     Ingredient,
@@ -29,25 +37,43 @@ from kptncook.models import (
     RecipeStep,
     StepIngredient,
     StepIngredientUnit,
+    scale_quantity,
 )
 
 logger = logging.getLogger(__name__)
-IMAGE_DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 
 
 class TandoorExporter:
     def export(self, recipes: list[Recipe]) -> list[str]:
-        filenames = []
+        validate_export_batch_size(len(recipes))
         for recipe in recipes:
-            filenames.append(self.export_recipe(recipe=recipe))
+            recipe.validate_scaled_quantities()
+            validate_export_id(recipe.id.oid)
+        budget = ExportBudget()
+        filenames = []
+        for index, recipe in enumerate(recipes):
+            try:
+                filenames.append(self.export_recipe(recipe=recipe, budget=budget))
+            except Exception as exc:
+                raise BatchExportError(
+                    (Path.cwd() / name for name in filenames),
+                    recipe.id.oid,
+                    len(recipes) - index - 1,
+                    exc,
+                ) from exc
         return filenames
 
-    def export_recipe(self, recipe: Recipe) -> str:
+    def export_recipe(
+        self, recipe: Recipe, *, budget: ExportBudget | None = None
+    ) -> str:
+        budget = budget or ExportBudget()
+        validate_export_id(recipe.id.oid)
         filename = self.get_export_filename(recipe=recipe)
         payload = self.get_recipe_payload(recipe=recipe)
-        image_bytes = self.get_cover_image_bytes(recipe=recipe)
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_path = Path(tmp_dir) / filename
+        image_bytes = self.get_cover_image_bytes(recipe=recipe, budget=budget)
+        scratch = tempfile.TemporaryDirectory()
+        try:
+            zip_path = Path(scratch.name) / filename
             entries: list[tuple[str, ZipContent]] = [
                 (
                     "recipe.json",
@@ -56,15 +82,42 @@ class TandoorExporter:
             ]
             if image_bytes is not None:
                 entries.append(("image.jpg", image_bytes))
-            write_zip(zip_path, entries)
-            move_to_target_dir(zip_path, Path.cwd() / filename)
-        return filename
+            write_zip(zip_path, entries, budget=budget)
+            target = move_to_free_target(
+                zip_path,
+                Path.cwd(),
+                stem=Path(filename).stem,
+                extension=".zip",
+                disambiguator=recipe.id.oid,
+                budget=budget,
+            )
+        finally:
+            try:
+                scratch.cleanup()
+            except OSError:
+                with suppress(Exception):
+                    logger.warning(
+                        "Could not clean up Tandoor staging directory %s", scratch.name
+                    )
+        return target.name
 
     def get_export_filename(self, recipe: Recipe) -> str:
-        title = localized_fallback(recipe.localized_title) or "kptncook-recipe"
-        return f"{asciify_string(title)}.zip"
+        """Return the preferred file name.
 
-    def get_cover_image_bytes(self, recipe: Recipe) -> bytes | None:
+        The actual name may get the recipe id appended if a file with this
+        name already exists (for example a second recipe with the same title).
+        """
+        title = (
+            localized_fallback(
+                recipe.localized_title, language=get_settings().kptncook_lang
+            )
+            or "kptncook-recipe"
+        )
+        return bounded_export_filename(asciify_string(title), ".zip")
+
+    def get_cover_image_bytes(
+        self, recipe: Recipe, *, budget: ExportBudget | None = None
+    ) -> bytes | None:
         cover = get_cover(image_list=recipe.image_list)
         if cover is None:
             return None
@@ -72,41 +125,43 @@ class TandoorExporter:
         if cover_url is None:
             return None
         try:
-            response = httpx.get(
-                cover_url,
-                follow_redirects=True,
-                timeout=IMAGE_DOWNLOAD_TIMEOUT,
-            )
-            response.raise_for_status()
+            return download_image(cover_url, follow_redirects=True, budget=budget)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 logger.info(
                     'Cover image for "%s" not found online any more.',
-                    localized_fallback(recipe.localized_title) or "kptncook-recipe",
+                    localized_fallback(
+                        recipe.localized_title, language=get_settings().kptncook_lang
+                    )
+                    or "kptncook-recipe",
                 )
             else:
                 logger.warning(
-                    "While trying to fetch the cover img a HTTP error occurred: %s: %s",
+                    "While trying to fetch the cover img a HTTP error occurred: %s",
                     exc.response.status_code,
-                    exc,
                 )
             return None
-        except httpx.RequestError as exc:
+        except httpx.RequestError:
             logger.warning(
-                "While trying to fetch the cover img a network error occurred: %s",
-                exc,
+                "Skipping cover image: download failed or exceeded limits",
             )
             return None
-        return response.content
 
     def get_recipe_payload(self, recipe: Recipe) -> dict[str, Any]:
+        recipe.validate_scaled_quantities()
         return {
-            "name": localized_fallback(recipe.localized_title) or "",
-            "description": localized_fallback(recipe.author_comment) or "",
-            "servings": 3,
+            "name": localized_fallback(
+                recipe.localized_title, language=get_settings().kptncook_lang
+            )
+            or "",
+            "description": localized_fallback(
+                recipe.author_comment, language=get_settings().kptncook_lang
+            )
+            or "",
+            "servings": recipe.servings,
             "source_url": self.get_source_url(recipe=recipe),
-            "prep_time": recipe.preparation_time,
-            "cook_time": recipe.cooking_time,
+            "working_time": recipe.preparation_time,
+            "waiting_time": recipe.cooking_time,
             "keywords": self.get_keywords(recipe=recipe),
             "steps": self.get_steps(recipe=recipe),
             "ingredients": self.get_ingredients(recipe=recipe),
@@ -116,67 +171,59 @@ class TandoorExporter:
         source_id = recipe.uid or recipe.id.oid
         return f"https://share.kptncook.com/{source_id}"
 
-    def get_keywords(self, recipe: Recipe) -> list[str]:
-        keywords = ["kptncook"]
-        if recipe.active_tags:
-            keywords.extend(self._filter_active_tags(recipe.active_tags))
+    def get_keywords(self, recipe: Recipe) -> list[dict[str, str]]:
+        names = ["kptncook", *(recipe.active_tags or [])]
         if recipe.rtype:
-            keywords.append(recipe.rtype)
-        return keywords
-
-    @staticmethod
-    def _filter_active_tags(active_tags: list[str]) -> list[str]:
-        return [tag for tag in active_tags if tag != "kptncook"]
+            names.append(recipe.rtype)
+        return [{"name": name} for name in dict.fromkeys(names)]
 
     def get_steps(self, recipe: Recipe) -> list[dict[str, Any]]:
         steps = []
         for step in recipe.steps:
             steps.append(
                 {
-                    "instruction": get_step_text(step),
-                    "ingredients": self.get_step_ingredients(step=step),
+                    "instruction": get_step_text(
+                        step, language=get_settings().kptncook_lang, markup=True
+                    ),
+                    "ingredients": self.get_step_ingredients(
+                        step=step, servings=recipe.servings
+                    ),
                 }
             )
         return steps
 
-    def get_step_ingredients(self, step: RecipeStep) -> list[dict[str, Any]]:
+    def get_step_ingredients(
+        self, step: RecipeStep, servings: int = 1
+    ) -> list[dict[str, Any]]:
         ingredients = []
         for ingredient in step.ingredients or []:
-            payload = self.get_step_ingredient_payload(ingredient=ingredient)
+            payload = self.get_step_ingredient_payload(
+                ingredient=ingredient, servings=servings
+            )
             if payload is not None:
                 ingredients.append(payload)
         return ingredients
 
     def get_step_ingredient_payload(
-        self, ingredient: StepIngredient | None
+        self, ingredient: StepIngredient | None, servings: int = 1
     ) -> dict[str, Any] | None:
         if ingredient is None:
             return None
-        ingredient_name = self.get_step_ingredient_name(ingredient=ingredient) or ""
+        ingredient_name = self.get_step_ingredient_name(ingredient=ingredient)
+        if not ingredient_name:
+            logger.debug(
+                "Skipping Tandoor step ingredient without a resolvable food name."
+            )
+            return None
         payload = {
-            "amount": ingredient.quantity,
+            "amount": scale_quantity(ingredient.quantity, servings),
             "unit": self.get_step_unit_payload(unit=ingredient.unit),
             "food": {"name": ingredient_name},
         }
         return {key: value for key, value in payload.items() if value is not None}
 
     def get_step_ingredient_name(self, ingredient: StepIngredient) -> str | None:
-        details = ingredient.ingredient
-        if details is None:
-            return None
-        if details.uncountable_title:
-            title = localized_fallback(details.uncountable_title)
-            if title:
-                return title
-        if details.localized_title:
-            title = localized_fallback(details.localized_title)
-            if title:
-                return title
-        if details.number_title:
-            title = localized_fallback(details.number_title)
-            if title:
-                return title
-        return None
+        return ingredient_name(ingredient.ingredient, get_settings().kptncook_lang)
 
     def get_step_unit_payload(
         self, unit: StepIngredientUnit | None
@@ -185,8 +232,10 @@ class TandoorExporter:
             return None
         for candidate in (
             unit.name,
-            localized_fallback(unit.localized_title),
-            localized_fallback(unit.short_title),
+            localized_fallback(
+                unit.localized_title, language=get_settings().kptncook_lang
+            ),
+            localized_fallback(unit.short_title, language=get_settings().kptncook_lang),
         ):
             if candidate:
                 return {"name": candidate}
@@ -194,34 +243,52 @@ class TandoorExporter:
 
     def get_ingredients(self, recipe: Recipe) -> list[dict[str, Any]]:
         ingredients = []
+        skipped: set[int] = set()
         for group_label, group_ingredients in iter_ingredient_groups(
             recipe.ingredients
         ):
-            if group_label:
-                ingredients.append(self.get_group_header_payload(label=group_label))
+            rows = []
             for ingredient in group_ingredients:
-                ingredients.append(self.get_ingredient_payload(ingredient=ingredient))
+                payload = self.get_ingredient_payload(
+                    ingredient=ingredient, servings=recipe.servings
+                )
+                if payload is None:
+                    skipped.add(id(ingredient))
+                else:
+                    rows.append(payload)
+            if rows and group_label:
+                ingredients.append(self.get_group_header_payload(label=group_label))
+            ingredients.extend(rows)
+        if skipped:
+            for row, ingredient in enumerate(recipe.ingredients, start=1):
+                if id(ingredient) in skipped:
+                    with suppress(Exception):
+                        logger.warning(
+                            "Skipping Tandoor main ingredient row %d in recipe %s "
+                            "without a resolvable food name",
+                            row,
+                            recipe.id.oid,
+                        )
         return ingredients
 
     def get_group_header_payload(self, label: str) -> dict[str, Any]:
         return {"note": label, "is_header": True, "no_amount": True, "amount": 0}
 
-    def get_ingredient_payload(self, ingredient: Ingredient) -> dict[str, Any]:
-        ingredient_name = self.get_ingredient_name(ingredient=ingredient) or ""
+    def get_ingredient_payload(
+        self, ingredient: Ingredient, servings: int = 1
+    ) -> dict[str, Any] | None:
+        ingredient_name = self.get_ingredient_name(ingredient=ingredient)
+        if not ingredient_name:
+            return None
         payload = {
-            "amount": ingredient.quantity,
+            "amount": scale_quantity(ingredient.quantity, servings),
             "unit": self.get_unit_payload(measure=ingredient.measure),
             "food": {"name": ingredient_name},
         }
         return {key: value for key, value in payload.items() if value is not None}
 
     def get_ingredient_name(self, ingredient: Ingredient) -> str | None:
-        details = ingredient.ingredient
-        if details.uncountable_title is not None:
-            title = localized_fallback(details.uncountable_title)
-            if title:
-                return title
-        return localized_fallback(details.localized_title)
+        return ingredient_name(ingredient.ingredient, get_settings().kptncook_lang)
 
     def get_unit_payload(self, measure: str | None) -> dict[str, str] | None:
         if measure is None:
