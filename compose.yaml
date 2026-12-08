@@ -1,8 +1,15 @@
 # Compose template for running kptncook with Portainer (Unraid host).
 #
+# The container runs permanently and starts `kptncook sync` once a day at
+# SYNC_TIME (time zone TZ). It does not sync on start, so a Portainer GitOps
+# redeploy does not trigger a sync. A sync that is running when the container
+# is stopped may finish (up to stop_grace_period).
+#
 # Secrets and the Mealie URL are not stored in this repository. Set them as
 # environment variables of the Portainer stack (or in a .env file next to this
 # file): KPTNCOOK_API_KEY, KPTNCOOK_ACCESS_TOKEN, MEALIE_URL, MEALIE_API_TOKEN.
+#
+# Run a sync by hand:   docker exec kptncook2 kptncook sync
 #
 # The image is built by .github/workflows/docker.yml on every push to main.
 
@@ -13,18 +20,20 @@ services:
         container_name: kptncook2
         #network_mode: host
         cpuset: "4-11"
+        restart: unless-stopped
+        stop_grace_period: 10m
         volumes:
             - /mnt/user/appdata/docker/kptncookSync2:/data
         labels:
             - net.unraid.docker.managed=dockerman
             - com.centurylinklabs.watchtower.enable=true
         environment:
+            - TZ=Europe/Berlin
+            - SYNC_TIME=03:00
             - KPTNCOOK_API_KEY=${KPTNCOOK_API_KEY:-}
             - KPTNCOOK_ACCESS_TOKEN=${KPTNCOOK_ACCESS_TOKEN:-}
             - MEALIE_URL=${MEALIE_URL:-}
             - MEALIE_API_TOKEN=${MEALIE_API_TOKEN:-}
-        command: sync
-        #command: backup-favorites
-        #entrypoint: ["tail", "-f", "/dev/null"]
-        #entrypoint: ["/bin/sh", "-c"]
-        #command: ["kptncook backup-favorites && kptncook sync-with-mealie && kptncook sync"]
+        entrypoint: ["python", "/app/scheduler.py"]
+        # Arguments for kptncook, run daily at SYNC_TIME.
+        command: ["sync"]

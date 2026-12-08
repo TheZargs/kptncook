@@ -27,6 +27,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH=/app/.venv/bin:$PATH
 
 COPY --from=builder /app/.venv /app/.venv
+# Daily scheduler for long-running deployments (see compose.yaml).
+COPY docker/scheduler.py /app/scheduler.py
 
 VOLUME ["/data"]
 
