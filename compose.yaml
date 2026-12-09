@@ -29,7 +29,7 @@ services:
             - com.centurylinklabs.watchtower.enable=true
         environment:
             - TZ=Europe/Berlin
-            - SYNC_TIME=03:00
+            - SYNC_TIME=05:30
             - KPTNCOOK_API_KEY=${KPTNCOOK_API_KEY:-}
             - KPTNCOOK_ACCESS_TOKEN=${KPTNCOOK_ACCESS_TOKEN:-}
             - MEALIE_URL=${MEALIE_URL:-}
